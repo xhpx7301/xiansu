@@ -1512,7 +1512,7 @@ show_one_tc_stats() {
         echo "  未发现流量队列规则。"
         return 0
     fi
-    while IFS=$'\t' read -r kind handle rate burst latency bytes packets drops overlimits backlog; do
+    while IFS='|' read -r kind handle rate burst latency bytes packets drops overlimits backlog; do
         [ -n "$kind" ] || continue
         case "$kind" in
             cake) kind="CAKE 智能队列" ;;
@@ -1531,7 +1531,7 @@ show_one_tc_stats() {
         printf '  累计发送：%s | 数据包：%s\n' "$(format_bytes "${bytes:-0}")" "${packets:-0}"
         printf '  丢包：%s | 超限次数：%s | 当前积压：%s\n' "${drops:-0}" "${overlimits:-0}" "${backlog:-0}"
     done < <(printf '%s\n' "$raw" | awk '
-        function emit() { if (kind != "") print kind "\t" handle "\t" rate "\t" burst "\t" latency "\t" bytes "\t" packets "\t" drops "\t" overlimits "\t" backlog }
+        function emit() { if (kind != "") print kind "|" handle "|" rate "|" burst "|" latency "|" bytes "|" packets "|" drops "|" overlimits "|" backlog }
         /^qdisc / {
             emit()
             kind=$2; handle=$3; rate=""; burst=""; latency=""; bytes=0; packets=0; drops=0; overlimits=0; backlog="0b"
