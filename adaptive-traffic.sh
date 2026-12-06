@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="2.0.1"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
@@ -635,10 +635,12 @@ format_full_time() {
 
 calc_deficit_bytes() {
     local hour_rx="$1" hour_tx="$2" hour_dl="$3" effective_rx target deficit
+    # 异步补充下载发生在跨小时后，用于补足上一小时缺口，不应抵扣当前小时自身的入站目标。
     if [ "$TRAFFIC_STATS_MODE" = port ]; then
-        effective_rx=$((hour_rx + hour_dl))
-    else
         effective_rx="$hour_rx"
+    else
+        effective_rx=$((hour_rx - hour_dl))
+        [ "$effective_rx" -ge 0 ] || effective_rx=0
     fi
     target="$(awk -v tx="$hour_tx" -v fraction="$DOWNLOAD_RX_FRACTION" 'BEGIN {printf "%.0f", tx*fraction}')"
     deficit=$((target - effective_rx))
@@ -991,12 +993,13 @@ show_dashboard() {
 
     if [ "$TRAFFIC_STATS_MODE" = port ]; then
         business_hour_rx="$hour_rx"; business_month_rx="$month_rx"
-        effective_hour_rx=$((hour_rx + ST_HOUR_DOWNLOAD_BYTES))
+        effective_hour_rx="$business_hour_rx"
         effective_month_rx=$((month_rx + ST_MONTH_DOWNLOAD_BYTES))
     else
         business_hour_rx=$((hour_rx - ST_HOUR_DOWNLOAD_BYTES)); [ "$business_hour_rx" -ge 0 ] || business_hour_rx=0
         business_month_rx=$((month_rx - ST_MONTH_DOWNLOAD_BYTES)); [ "$business_month_rx" -ge 0 ] || business_month_rx=0
-        effective_hour_rx="$hour_rx"; effective_month_rx="$month_rx"
+        effective_hour_rx="$business_hour_rx"
+        effective_month_rx="$month_rx"
     fi
 
     month_target="$(awk -v tx="$month_tx" -v fraction="$DOWNLOAD_RX_FRACTION" 'BEGIN {printf "%.0f", tx*fraction}')"
@@ -1042,8 +1045,8 @@ show_dashboard() {
         "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
     printf '%s本小时累计（北京时间）%s | 入站(RX)：%s%s%s | 出站(TX)：%s%s%s | 入/出：%s%s%s\n' \
         "$dim" "$reset" "$cyan" "$(format_bytes "$hour_rx")" "$reset" "$yellow" "$(format_bytes "$hour_tx")" "$reset" "$green" "$ratio" "$reset"
-    printf '入站拆分：%s %s | 补充下载 %s | 合计用于目标 %s\n' \
-        "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '其他入站约'; fi)" "$(format_bytes "$business_hour_rx")" "$(format_bytes "$ST_HOUR_DOWNLOAD_BYTES")" "$(format_bytes "$effective_hour_rx")"
+    printf '入站拆分：%s %s（用于本小时目标）| 本小时执行上轮补充 %s\n' \
+        "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '自然入站约'; fi)" "$(format_bytes "$business_hour_rx")" "$(format_bytes "$ST_HOUR_DOWNLOAD_BYTES")"
     printf '当前小时目标：出站 × %s%s%s = %s%s%s | 当前小时缺口：%s%s%s\n' \
         "$yellow" "$DOWNLOAD_RX_FRACTION" "$reset" "$green" "$(format_bytes "$target")" "$reset" "$gap_color" "$(format_bytes "$gap")" "$reset"
     printf '补充下载：%s%s%s | 速率上限：%s%s Mbps%s | 单轮超时：%s%ss%s | 来源：%s腾讯镜像%s\n' \
