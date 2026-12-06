@@ -127,7 +127,7 @@ load_config_from_file() {
     DOWNLOAD_RX_FRACTION="${DOWNLOAD_RX_FRACTION:-2}"
     MAX_DOWNLOAD_BYTES_PER_HOUR="${MAX_DOWNLOAD_BYTES_PER_HOUR:-0}"
     DOWNLOAD_URL="${DOWNLOAD_URL:-}"
-    DOWNLOAD_RATE_LIMIT="${DOWNLOAD_RATE_LIMIT-5000000}"
+    DOWNLOAD_RATE_LIMIT="${DOWNLOAD_RATE_LIMIT-3750000}"
     DOWNLOAD_TIMEOUT_SECONDS="${DOWNLOAD_TIMEOUT_SECONDS:-1800}"
 }
 
@@ -165,8 +165,8 @@ DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 # 腾讯镜像中的公开 npm 包；可替换为你有权访问的腾讯对象/软件包 URL
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
-# 下载请求的速率上限，curl 使用字节/秒；5000000 约等于 40 Mbps
-DOWNLOAD_RATE_LIMIT="5000000"
+# 下载请求的速率上限，curl 使用字节/秒；3750000 约等于 30 Mbps
+DOWNLOAD_RATE_LIMIT="3750000"
 # 每轮下载的总超时秒数（按整轮总耗时计算），防止异常 URL 长时间阻塞
 DOWNLOAD_TIMEOUT_SECONDS=1800
 EOF
@@ -1910,7 +1910,7 @@ config_submenu() {
                         3) port_list_menu ;;
                         4) configure_one DOWNLOAD_RX_FRACTION "目标入站/出站比例（2 表示入站为出站的 2 倍）" || true; pause_menu ;;
                         5) configure_one MAX_DOWNLOAD_BYTES_PER_HOUR "每小时最大下载字节数（0 为不限）" || true; pause_menu ;;
-                        6) configure_one DOWNLOAD_RATE_LIMIT "下载限速 Mbps（40 表示 40 Mbps，0 为不限）" || true; pause_menu ;;
+                        6) configure_one DOWNLOAD_RATE_LIMIT "下载限速 Mbps（30 表示 30 Mbps，0 为不限）" || true; pause_menu ;;
                         7) configure_one DOWNLOAD_URL "下载 URL" || true; pause_menu ;;
                         8) configure_one DOWNLOAD_TIMEOUT_SECONDS "单轮下载总超时秒数（0 为不限）" || true; pause_menu ;;
                         0) break ;;

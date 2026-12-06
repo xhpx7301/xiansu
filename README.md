@@ -14,7 +14,7 @@
 - 按北京时间每月 1 日 00:00 重置月度统计，显示本月累计入站、出站、当前缺口和实际补充流量。
 - 默认目标为：入站流量达到出站流量的 `2` 倍，即入站比出站多 100%。
 - 发现入站缺口后，在后台异步子进程中从配置的腾讯 npm 镜像批量复用连接（HTTP Keep-Alive / HTTP/2）下载文件补足，不阻塞每秒限速采样，并按整轮总耗时执行超时控制。
-- 补充下载默认限制为 `5000000` 字节/秒，约等于 `40 Mbps`。
+- 补充下载默认限制为 `3750000` 字节/秒，约等于 `30 Mbps`。
 - 下载内容写入 `/dev/null`，不会在硬盘上累积下载文件；日志文件达到 5 MiB 自动轮转。
 - 支持通过 IFB 对入站和出站同时限速。
 - `xs` 首页提供终端状态面板，集中显示服务、网卡、队列算法、小时流量、当前限速阶段和入站补充缺口。
@@ -118,7 +118,7 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
-DOWNLOAD_RATE_LIMIT="5000000"
+DOWNLOAD_RATE_LIMIT="3750000"
 DOWNLOAD_TIMEOUT_SECONDS=1800
 ```
 
@@ -137,7 +137,7 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
-DOWNLOAD_RATE_LIMIT="5000000"
+DOWNLOAD_RATE_LIMIT="3750000"
 ```
 
 `DOWNLOAD_RX_FRACTION=2` 的含义是：
@@ -196,7 +196,7 @@ sudo journalctl -u adaptive-traffic.service --since '2 hours ago' --no-pager | g
 `curl --limit-rate` 使用字节/秒，不是 bit/s：
 
 ```text
-5000000 bytes/s × 8 ≈ 40 Mbps
+3750000 bytes/s × 8 = 30 Mbps
 ```
 
 如果将 `MAX_DOWNLOAD_BYTES_PER_HOUR` 设置为具体数值，达到上限后可能无法完成入站为出站 `2` 倍的目标；设置为 `0` 表示不设置每小时补充上限。
