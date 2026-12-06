@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.1"
+readonly SCRIPT_VERSION="2.1.0"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
@@ -100,15 +100,25 @@ next_hour_epoch() {
 
 load_config_from_file() {
     local cfg_file="$1"
-    unset IFACE RATE_STAGES RECOVERY_RATE_MBPS RECOVERY_SECONDS DIRECTION QDISC_TYPE \
+    unset IFACE RATE_STAGES ACTIVE_RATE_MBPS RECOVERY_RATE_MBPS RECOVERY_SECONDS \
+        RECOVERY_MODE RECOVERY_DECAY_RATIO DIRECTION QDISC_TYPE \
         TRAFFIC_STATS_MODE PROXY_PORTS PROXY_PORT DOWNLOAD_ENABLED DOWNLOAD_RX_FRACTION \
         MAX_DOWNLOAD_BYTES_PER_HOUR DOWNLOAD_URL DOWNLOAD_RATE_LIMIT DOWNLOAD_TIMEOUT_SECONDS
     # shellcheck disable=SC1090
     . "$cfg_file"
     IFACE="${IFACE:-}"
-    RATE_STAGES="${RATE_STAGES:-160:15,80:15,40:0}"
-    RECOVERY_RATE_MBPS="${RECOVERY_RATE_MBPS:-5}"
-    RECOVERY_SECONDS="${RECOVERY_SECONDS:-30}"
+    RATE_STAGES="${RATE_STAGES:-160:15,100:15,60:25,30:0}"
+    RECOVERY_RATE_MBPS="${RECOVERY_RATE_MBPS:-10}"
+    if [ -z "${ACTIVE_RATE_MBPS:-}" ]; then
+        if [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v r="$RECOVERY_RATE_MBPS" 'BEGIN { exit !(r > 20) }'; then
+            ACTIVE_RATE_MBPS="$RECOVERY_RATE_MBPS"
+        else
+            ACTIVE_RATE_MBPS=20
+        fi
+    fi
+    RECOVERY_SECONDS="${RECOVERY_SECONDS:-25}"
+    RECOVERY_MODE="${RECOVERY_MODE:-gradual}"
+    RECOVERY_DECAY_RATIO="${RECOVERY_DECAY_RATIO:-1}"
     DIRECTION="${DIRECTION:-egress}"
     QDISC_TYPE="${QDISC_TYPE:-auto}"
     TRAFFIC_STATS_MODE="${TRAFFIC_STATS_MODE:-interface}"
@@ -128,10 +138,17 @@ load_config() {
 # 网卡留空时自动使用默认路由的网卡
 IFACE=""
 # 限速阶段：速率 Mbps，持续秒数；最后一个阶段 0 表示持续运行
-RATE_STAGES="160:15,80:15,40:0"
-# 只有达到该吞吐率才推进限速阶段；低于该值持续 RECOVERY_SECONDS 后恢复第一阶段
-RECOVERY_RATE_MBPS=5
-RECOVERY_SECONDS=30
+RATE_STAGES="160:15,100:15,60:25,30:0"
+# 高负载降挡阈值 (Mbps)：吞吐率 >= 该值时累加活跃计时并逐步降挡
+ACTIVE_RATE_MBPS=20
+# 低负载恢复阈值 (Mbps)：吞吐率 < 该值时开始回血/恢复；介于两阈值之间冻结当前挡位
+RECOVERY_RATE_MBPS=10
+# 恢复模式：gradual 渐进回血（按倍率逐秒回退活跃计时）；reset 连续低速满 RECOVERY_SECONDS 后直接重置
+RECOVERY_MODE="gradual"
+# gradual 模式每低速 1 秒回退的活跃秒数（如 1 表示 1:1 渐进回血）
+RECOVERY_DECAY_RATIO=1
+# gradual 模式下为最低挡最大缓冲秒数（防止超长下载后恢复过慢）；reset 模式下为重置所需连续低速秒数
+RECOVERY_SECONDS=25
 # egress 只限制出站；both 同时把入站导入 IFB 后限速
 DIRECTION="egress"
 # 队列算法：auto 优先 CAKE，不支持时自动回退至 TBF + FQ/FQ-CoDel；也可指定 cake 或 tbf
@@ -200,11 +217,25 @@ validate_config() {
     if [[ "$DOWNLOAD_ENABLED" != true && "$DOWNLOAD_ENABLED" != false ]]; then
         echo "配置错误：DOWNLOAD_ENABLED 必须是 true 或 false" >&2; err=1
     fi
+    if [[ "$RECOVERY_MODE" != gradual && "$RECOVERY_MODE" != reset ]]; then
+        echo "配置错误：RECOVERY_MODE 必须是 gradual 或 reset" >&2; err=1
+    fi
     if ! is_uint "$RECOVERY_SECONDS" || [ "$RECOVERY_SECONDS" -le 0 ]; then
         echo "配置错误：RECOVERY_SECONDS 必须是大于 0 的整数" >&2; err=1
     fi
+    if ! [[ "$ACTIVE_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "配置错误：ACTIVE_RATE_MBPS 必须是非负数字" >&2; err=1
+    fi
     if ! [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
         echo "配置错误：RECOVERY_RATE_MBPS 必须是非负数字" >&2; err=1
+    fi
+    if [[ "$ACTIVE_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        if ! awk -v a="$ACTIVE_RATE_MBPS" -v r="$RECOVERY_RATE_MBPS" 'BEGIN { exit !(a >= r) }'; then
+            echo "配置错误：ACTIVE_RATE_MBPS ($ACTIVE_RATE_MBPS) 必须大于或等于 RECOVERY_RATE_MBPS ($RECOVERY_RATE_MBPS)" >&2; err=1
+        fi
+    fi
+    if ! [[ "$RECOVERY_DECAY_RATIO" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v x="$RECOVERY_DECAY_RATIO" 'BEGIN { exit !(x > 0 && x <= 10) }'; then
+        echo "配置错误：RECOVERY_DECAY_RATIO 必须在 (0, 10] 之间" >&2; err=1
     fi
     if ! is_uint "$MAX_DOWNLOAD_BYTES_PER_HOUR"; then
         echo "配置错误：MAX_DOWNLOAD_BYTES_PER_HOUR 必须是非负整数" >&2; err=1
@@ -450,6 +481,20 @@ stage_rate() {
         total=$((total + seconds))
     done
     printf '%s' "${stages[-1]%%:*}"
+}
+
+finite_stage_seconds() {
+    local stage seconds total=0
+    local -a stages
+    IFS=',' read -ra stages <<< "$RATE_STAGES"
+    for stage in "${stages[@]}"; do
+        seconds="${stage#*:}"
+        if [ "$seconds" -eq 0 ]; then
+            break
+        fi
+        total=$((total + seconds))
+    done
+    printf '%s' "$total"
 }
 
 state_init_defaults() {
@@ -1041,8 +1086,13 @@ show_dashboard() {
     printf '当前限速：%s%s%s | 活跃计时：%s%ss%s\n' \
         "$yellow" "$rate_label" "$reset" "$yellow" "$ST_ACTIVE_SECONDS" "$reset"
     printf '限速阶段：%s%s%s\n' "$cyan" "$(format_rate_stages)" "$reset"
-    printf '恢复条件：低于 %s%s Mbps%s 持续 %s%s 秒%s | 当前时间 (北京时间)：%s%s%s\n' \
-        "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
+    if [ "$RECOVERY_MODE" = gradual ]; then
+        printf '高载降挡：≥ %s%s Mbps%s | 渐进回血：< %s%s Mbps%s（%s%sx%s，底挡缓冲 %s%ss%s）| 北京时间：%s%s%s\n' \
+            "$yellow" "$ACTIVE_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$cyan" "$RECOVERY_DECAY_RATIO" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
+    else
+        printf '高载降挡：≥ %s%s Mbps%s | 恢复重置：< %s%s Mbps%s 持续 %s%s 秒%s | 北京时间：%s%s%s\n' \
+            "$yellow" "$ACTIVE_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
+    fi
     printf '%s本小时累计（北京时间）%s | 入站(RX)：%s%s%s | 出站(TX)：%s%s%s | 入/出：%s%s%s\n' \
         "$dim" "$reset" "$cyan" "$(format_bytes "$hour_rx")" "$reset" "$yellow" "$(format_bytes "$hour_tx")" "$reset" "$green" "$ratio" "$reset"
     printf '入站拆分：%s %s（用于本小时目标）| 本小时执行上轮补充 %s\n' \
@@ -1073,7 +1123,8 @@ run() {
     local iface identity now hour month
     local prev_raw_rx=0 prev_raw_tx=0 raw_rx=0 raw_tx=0 rx=0 tx=0
     local prev_cs=0 now_cs=0 dt_cs=100 d_rx=0 d_tx=0 sample_bytes=0 sample_bps=0
-    local recovery_threshold_bps=0 recovery_cs=0 elapsed_cs=0 low_rate_cs=0 elapsed=0
+    local active_threshold_bps=0 recovery_threshold_bps=0 recovery_cs=0 decay_ratio_pct=100
+    local finite_stage_sec=0 max_elapsed_cs=0 decay_cs=0 elapsed_cs=0 low_rate_cs=0 elapsed=0
     local current_rate='' applied_rate='' last_state_flush=0 last_port_poll=0 state_dirty=0
 
     iface="$(detect_iface)" || die "无法检测默认路由网卡"
@@ -1099,8 +1150,13 @@ run() {
     trap cleanup_run EXIT
     trap 'exit 0' INT TERM
 
+    active_threshold_bps="$(awk -v m="$ACTIVE_RATE_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
     recovery_threshold_bps="$(awk -v m="$RECOVERY_RATE_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
     recovery_cs=$((RECOVERY_SECONDS * 100))
+    decay_ratio_pct="$(awk -v r="$RECOVERY_DECAY_RATIO" 'BEGIN {printf "%.0f", r*100}')"
+    [ "$decay_ratio_pct" -gt 0 ] || decay_ratio_pct=100
+    finite_stage_sec="$(finite_stage_seconds)"
+    max_elapsed_cs=$(((finite_stage_sec + RECOVERY_SECONDS) * 100))
 
     read_counters_vars "$iface" prev_raw_rx prev_raw_tx
     read_uptime_cs_var prev_cs
@@ -1217,7 +1273,7 @@ run() {
     last_port_poll="$now"
     state_save_all
 
-    log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，队列=${ACTIVE_QDISC_LABEL}（配置=$QDISC_TYPE），阶段=$RATE_STAGES，初始限速=${applied_rate} Mbps，目标倍率=$DOWNLOAD_RX_FRACTION"
+    log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，队列=${ACTIVE_QDISC_LABEL}（配置=$QDISC_TYPE），阶段=$RATE_STAGES，降挡≥${ACTIVE_RATE_MBPS}M/回血<${RECOVERY_RATE_MBPS}M（${RECOVERY_MODE} ${RECOVERY_DECAY_RATIO}x，缓冲${RECOVERY_SECONDS}s），初始限速=${applied_rate} Mbps，目标倍率=$DOWNLOAD_RX_FRACTION"
 
     while :; do
         sleep 1 &
@@ -1244,29 +1300,52 @@ run() {
         fi
         sample_bps=$((sample_bytes * 800 / dt_cs))
 
-        if [ "$sample_bps" -lt "$recovery_threshold_bps" ]; then
-            low_rate_cs=$((low_rate_cs + dt_cs))
-        else
+        if [ "$sample_bps" -ge "$active_threshold_bps" ]; then
             low_rate_cs=0
             elapsed_cs=$((elapsed_cs + dt_cs))
-        fi
-
-        if [ "$low_rate_cs" -ge "$recovery_cs" ] && [ "$elapsed_cs" -gt 0 ]; then
-            elapsed_cs=0
+            if [ "$RECOVERY_MODE" = gradual ] && [ "$elapsed_cs" -gt "$max_elapsed_cs" ]; then
+                elapsed_cs="$max_elapsed_cs"
+            fi
+        elif [ "$sample_bps" -lt "$recovery_threshold_bps" ]; then
+            if [ "$RECOVERY_MODE" = gradual ]; then
+                if [ "$elapsed_cs" -gt 0 ]; then
+                    decay_cs=$((dt_cs * decay_ratio_pct / 100))
+                    [ "$decay_cs" -gt 0 ] || decay_cs=1
+                    if [ "$elapsed_cs" -le "$decay_cs" ]; then
+                        elapsed_cs=0
+                        log "渐进回血完成：活跃计时归零，满额恢复第一阶段"
+                    else
+                        elapsed_cs=$((elapsed_cs - decay_cs))
+                    fi
+                fi
+            else
+                low_rate_cs=$((low_rate_cs + dt_cs))
+                if [ "$low_rate_cs" -ge "$recovery_cs" ] && [ "$elapsed_cs" -gt 0 ]; then
+                    elapsed_cs=0
+                    low_rate_cs=0
+                    log "流量恢复：连续 ${RECOVERY_SECONDS}s 低于 ${RECOVERY_RATE_MBPS} Mbps，重新应用第一阶段"
+                fi
+            fi
+        else
+            # 位于 [RECOVERY_RATE_MBPS, ACTIVE_RATE_MBPS) 迟滞舒适区：冻结当前挡位，不降挡也不重置
             low_rate_cs=0
-            log "流量恢复：连续 ${RECOVERY_SECONDS}s 低于 ${RECOVERY_RATE_MBPS} Mbps，重新应用第一阶段"
         fi
 
         elapsed=$((elapsed_cs / 100))
         current_rate="$(stage_rate "$elapsed")"
         if [ "$current_rate" != "$applied_rate" ]; then
+            local prev_applied="$applied_rate"
             apply_rate "$iface" "$current_rate"
             applied_rate="$current_rate"
             ST_CURRENT_RATE="$current_rate"
             ST_ACTIVE_QDISC="$ACTIVE_QDISC_LABEL"
             ST_ACTIVE_SECONDS="$elapsed"
             state_dirty=1
-            log "应用限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，活跃 ${elapsed}s）"
+            if awk -v cur="$current_rate" -v prev="$prev_applied" 'BEGIN { exit !(cur > prev) }'; then
+                log "恢复限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，剩余活跃 ${elapsed}s）"
+            else
+                log "应用限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，活跃 ${elapsed}s）"
+            fi
         fi
 
         now_epoch_var now
@@ -1618,14 +1697,20 @@ configure_one() {
             fi
             ;;
         RATE_STAGES)
-            [[ "$value" =~ ^[0-9]+([.][0-9]+)?:[0-9]+(,[0-9]+([.][0-9]+)?:[0-9]+)*$ ]] || { echo '格式示例：160:15,80:15,40:0'; return 1; }
+            [[ "$value" =~ ^[0-9]+([.][0-9]+)?:[0-9]+(,[0-9]+([.][0-9]+)?:[0-9]+)*$ ]] || { echo '格式示例：160:15,100:15,60:25,30:0'; return 1; }
             rhs="\"$value\""
             ;;
-        RECOVERY_RATE_MBPS|DOWNLOAD_RX_FRACTION)
+        ACTIVE_RATE_MBPS|RECOVERY_RATE_MBPS|DOWNLOAD_RX_FRACTION|RECOVERY_DECAY_RATIO)
             [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "请输入非负数字。"; return 1; }
             if [ "$key" = DOWNLOAD_RX_FRACTION ]; then
                 awk -v x="$value" 'BEGIN {exit !(x <= 10)}' || { echo "比例最大为 10。"; return 1; }
+            elif [ "$key" = RECOVERY_DECAY_RATIO ]; then
+                awk -v x="$value" 'BEGIN {exit !(x > 0 && x <= 10)}' || { echo "回血倍率必须在 (0, 10] 之间。"; return 1; }
             fi
+            ;;
+        RECOVERY_MODE)
+            [[ "$value" == gradual || "$value" == reset ]] || { echo "请输入 gradual 或 reset。"; return 1; }
+            rhs="\"$value\""
             ;;
         RECOVERY_SECONDS|MAX_DOWNLOAD_BYTES_PER_HOUR|DOWNLOAD_TIMEOUT_SECONDS)
             is_uint "$value" || { echo "请输入非负整数。"; return 1; }
@@ -1778,19 +1863,25 @@ config_submenu() {
                     echo "====== 限速策略与网卡 ======"
                     menu_option 1 "网卡（当前：${IFACE:-自动检测}）"
                     menu_option 2 "分阶段速率（当前：$RATE_STAGES）"
-                    menu_option 3 "恢复阈值（当前：$RECOVERY_RATE_MBPS Mbps）"
-                    menu_option 4 "恢复等待（当前：$RECOVERY_SECONDS 秒）"
-                    menu_option 5 "限速方向（当前：$DIRECTION）"
-                    menu_option 6 "队列算法（当前：$QDISC_TYPE；auto/cake/tbf）"
+                    menu_option 3 "高载降挡阈值（当前：≥ $ACTIVE_RATE_MBPS Mbps）"
+                    menu_option 4 "低载恢复阈值（当前：< $RECOVERY_RATE_MBPS Mbps）"
+                    menu_option 5 "恢复模式（当前：$RECOVERY_MODE；gradual 渐进 / reset 重置）"
+                    menu_option 6 "渐进回血倍率（当前：${RECOVERY_DECAY_RATIO}x）"
+                    menu_option 7 "底挡缓冲/恢复等待秒数（当前：$RECOVERY_SECONDS 秒）"
+                    menu_option 8 "限速方向（当前：$DIRECTION）"
+                    menu_option 9 "队列算法（当前：$QDISC_TYPE；auto/cake/tbf）"
                     menu_option 0 "返回配置菜单"
-                    read -r -p "请选择 [0-6]: " choice
+                    read -r -p "请选择 [0-9]: " choice
                     case "$choice" in
                         1) configure_one IFACE "网卡名（输入 auto 自动检测）" || true; pause_menu ;;
                         2) configure_one RATE_STAGES "分阶段速率 Mbps:秒数" || true; pause_menu ;;
-                        3) configure_one RECOVERY_RATE_MBPS "低于该吞吐率时开始恢复计时 (Mbps)" || true; pause_menu ;;
-                        4) configure_one RECOVERY_SECONDS "低速持续多少秒后恢复" || true; pause_menu ;;
-                        5) configure_one DIRECTION "输入 egress 或 both" || true; pause_menu ;;
-                        6) configure_one QDISC_TYPE "队列算法（auto/cake/tbf）" || true; pause_menu ;;
+                        3) configure_one ACTIVE_RATE_MBPS "达到该吞吐率时开始推进降挡 (Mbps)" || true; pause_menu ;;
+                        4) configure_one RECOVERY_RATE_MBPS "低于该吞吐率时开始恢复回血 (Mbps)" || true; pause_menu ;;
+                        5) configure_one RECOVERY_MODE "恢复模式（gradual 渐进回血，reset 连续低速重置）" || true; pause_menu ;;
+                        6) configure_one RECOVERY_DECAY_RATIO "每低速 1 秒回退多少活跃秒数（如 1）" || true; pause_menu ;;
+                        7) configure_one RECOVERY_SECONDS "gradual 底挡缓冲秒数 / reset 连续低速秒数" || true; pause_menu ;;
+                        8) configure_one DIRECTION "输入 egress 或 both" || true; pause_menu ;;
+                        9) configure_one QDISC_TYPE "队列算法（auto/cake/tbf）" || true; pause_menu ;;
                         0) break ;;
                         *) echo "无效选项"; sleep 1 ;;
                     esac

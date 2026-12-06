@@ -4,10 +4,10 @@
 
 ## 功能
 
-- 默认限速阶段：`160 Mbps` 持续 15 秒，随后 `80 Mbps` 持续 15 秒，最后保持 `40 Mbps`。
+- 默认限速阶段：`160 Mbps` 持续 15 秒 → `100 Mbps` 持续 15 秒 → `60 Mbps` 持续 25 秒 → 最后保持 `30 Mbps`。
 - 默认限速方向为出站，限制整张网卡上的出站流量；`egress` 模式下仅按出站速率判定阶段，避免入站或补充下载干扰出站限速。
 - 队列算法默认 `auto`：优先使用 `CAKE` 智能队列，内核不支持时自动回退至 `TBF + FQ/FQ-CoDel`（保留 BBR 友好性并将最小突发设为 64 KiB 防止 GSO 丢包）。
-- 当采样吞吐率低于 `5 Mbps` 并持续 `30 秒` 时，恢复到 `160 Mbps` 第一阶段。
+- 双阈值迟滞与渐进回血：吞吐率 `≥ 20 Mbps` 累加活跃计时推进降挡；`< 10 Mbps` 按 `1:1` 逐秒渐进回血（最低挡带 `25 秒` 缓冲上限，避免超长下载后恢复过慢，也避免反复满血爆发触发云商限速）；介于 `10–20 Mbps` 时冻结当前挡位。同时保留 `RECOVERY_MODE="reset"` 传统连续低速重置模式。
 - 按北京时间（UTC+8）小时和月度采用增量累计统计整机入站和出站字节数；服务重启和服务器重启都不会清零本月累计。
 - 支持整卡统计和多个代理端口统计；端口模式可统计 TCP/UDP 49912 等固定监听端口。
 - 状态面板分别显示网卡总入站和脚本补充下载量，便于判断实际补充情况。
@@ -103,9 +103,12 @@ sudo /usr/local/bin/adaptive-traffic.sh update
 
 ```bash
 IFACE=""
-RATE_STAGES="160:15,80:15,40:0"
-RECOVERY_RATE_MBPS=5
-RECOVERY_SECONDS=30
+RATE_STAGES="160:15,100:15,60:25,30:0"
+ACTIVE_RATE_MBPS=20
+RECOVERY_RATE_MBPS=10
+RECOVERY_MODE="gradual"
+RECOVERY_DECAY_RATIO=1
+RECOVERY_SECONDS=25
 DIRECTION="egress"
 QDISC_TYPE="auto"
 
@@ -170,15 +173,19 @@ sudo journalctl -u adaptive-traffic.service --since '2 hours ago' --no-pager | g
 
 ## 限速和恢复逻辑
 
-脚本每秒读取一次网卡收发计数器。只有当采样吞吐率达到 `RECOVERY_RATE_MBPS` 时，才会推进限速阶段：
+脚本每秒读取一次网卡收发计数器并按真实时间间隔折算吞吐率。采用**双阈值迟滞 + 渐进回血**状态机：
 
 ```text
-高流量活跃 0-15 秒       160 Mbps
-高流量活跃 15-30 秒       80 Mbps
-高流量活跃超过 30 秒      40 Mbps
+高流量活跃 0–15 秒        160 Mbps
+高流量活跃 15–30 秒       100 Mbps
+高流量活跃 30–55 秒        60 Mbps
+高流量活跃超过 55 秒       30 Mbps（默认活跃计时封顶在 55 + 25 = 80 秒）
 ```
 
-当采样吞吐率低于 `RECOVERY_RATE_MBPS` 并连续达到 `RECOVERY_SECONDS`，阶段计时清零并恢复到 160 Mbps。低流量保活数据不会不断推动脚本降到更低阶段。
+- **高负载降挡**：仅当采样吞吐率 `≥ ACTIVE_RATE_MBPS`（默认 `20 Mbps`）时累加活跃计时并推进降挡；
+- **迟滞舒适区**：吞吐率介于 `[RECOVERY_RATE_MBPS, ACTIVE_RATE_MBPS)`（默认 `10–20 Mbps`）时冻结当前挡位，正常看视频等中低负载不会被推向最低挡；
+- **渐进回血（`RECOVERY_MODE="gradual"`，默认）**：吞吐率 `< RECOVERY_RATE_MBPS`（默认 `10 Mbps`）时，每低速 1 秒使活跃计时按 `RECOVERY_DECAY_RATIO`（默认 `1`）回退 1 秒，依次平滑回升至 `60 → 100 → 160 Mbps`，不会因偶发 1 秒脉冲前功尽弃；最低挡活跃计时封顶在 `有限阶段总时长 + RECOVERY_SECONDS`（默认 `80s`），既保证长下载结束后约 25 秒就能脱离 `30 Mbps`，又防止频繁满血爆发踩中云商 QoS 限速线；
+- 如需传统“连续低速满 N 秒一次性重置到第一阶段”，可将 `RECOVERY_MODE` 设为 `reset`。
 
 `DIRECTION="egress"` 仅对出站方向限速，并只按出站速率判定限速阶段。设置为 `DIRECTION="both"` 时，脚本会创建 `ifb-at`，使用固定优先级过滤器把入站流量导入后再同时对出站与入站限速（按单向峰值判定限速阶段）。队列算法默认 `QDISC_TYPE="auto"`，优先使用 `CAKE`，内核不支持时自动回退至 `TBF + FQ/FQ-CoDel`（动态换挡优先使用 `tc qdisc change` 避免清空队列）。`tc` 是网卡级规则，服务器已有其他 qdisc 或流量整形配置时应先检查，避免规则互相覆盖。
 
