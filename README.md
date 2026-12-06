@@ -5,18 +5,19 @@
 ## 功能
 
 - 默认限速阶段：`160 Mbps` 持续 15 秒，随后 `80 Mbps` 持续 15 秒，最后保持 `40 Mbps`。
-- 默认限速方向为出站，限制整张网卡上的出站流量。
+- 默认限速方向为出站，限制整张网卡上的出站流量；`egress` 模式下仅按出站速率判定阶段，避免入站或补充下载干扰出站限速。
+- 队列算法默认 `auto`：优先使用 `CAKE` 智能队列，内核不支持时自动回退至 `TBF + FQ/FQ-CoDel`（保留 BBR 友好性并将最小突发设为 64 KiB 防止 GSO 丢包）。
 - 当采样吞吐率低于 `5 Mbps` 并持续 `30 秒` 时，恢复到 `160 Mbps` 第一阶段。
-- 按北京时间（UTC+8）小时统计整机入站和出站字节数。
+- 按北京时间（UTC+8）小时和月度采用增量累计统计整机入站和出站字节数；服务重启和服务器重启都不会清零本月累计。
 - 支持整卡统计和多个代理端口统计；端口模式可统计 TCP/UDP 49912 等固定监听端口。
 - 状态面板分别显示网卡总入站和脚本补充下载量，便于判断实际补充情况。
-- 按北京时间每月 1 日 00:00 重置月度统计，显示本月累计入站、出站、当前缺口和实际补充流量；服务重启不会清零。
-- 默认目标为：入站流量达到出站流量的 `1.4` 倍，即入站比出站多 40%。
-- 发现入站缺口后，从配置的腾讯 npm 镜像重复下载文件补足。
+- 按北京时间每月 1 日 00:00 重置月度统计，显示本月累计入站、出站、当前缺口和实际补充流量。
+- 默认目标为：入站流量达到出站流量的 `2` 倍，即入站比出站多 100%。
+- 发现入站缺口后，在后台异步子进程中从配置的腾讯 npm 镜像批量复用连接（HTTP Keep-Alive / HTTP/2）下载文件补足，不阻塞每秒限速采样，并按整轮总耗时执行超时控制。
 - 补充下载默认限制为 `5000000` 字节/秒，约等于 `40 Mbps`。
-- 下载内容写入 `/dev/null`，不会在硬盘上累积下载文件。
+- 下载内容写入 `/dev/null`，不会在硬盘上累积下载文件；日志文件达到 5 MiB 自动轮转。
 - 支持通过 IFB 对入站和出站同时限速。
-- `xs` 首页提供终端状态面板，集中显示服务、网卡、小时流量、当前限速阶段和入站补充缺口。
+- `xs` 首页提供终端状态面板，集中显示服务、网卡、队列算法、小时流量、当前限速阶段和入站补充缺口。
 
 ## 环境要求
 
@@ -106,13 +107,14 @@ RATE_STAGES="160:15,80:15,40:0"
 RECOVERY_RATE_MBPS=5
 RECOVERY_SECONDS=30
 DIRECTION="egress"
+QDISC_TYPE="auto"
 
 DOWNLOAD_ENABLED=true
 TRAFFIC_STATS_MODE="interface"
 PROXY_PORTS="49912"
-DOWNLOAD_RX_FRACTION=1.4
+DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
-DOWNLOAD_URL="https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz"
+DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
 DOWNLOAD_RATE_LIMIT="5000000"
 DOWNLOAD_TIMEOUT_SECONDS=1800
 ```
@@ -129,16 +131,16 @@ sudo nano /etc/adaptive-traffic/config.env
 DOWNLOAD_ENABLED=true
 TRAFFIC_STATS_MODE="interface"
 PROXY_PORTS="49912"
-DOWNLOAD_RX_FRACTION=1.4
+DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
-DOWNLOAD_URL="https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz"
+DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
 DOWNLOAD_RATE_LIMIT="5000000"
 ```
 
-`DOWNLOAD_RX_FRACTION=1.4` 的含义是：
+`DOWNLOAD_RX_FRACTION=2` 的含义是：
 
 ```text
-目标入站 = 出站 × 1.4
+目标入站 = 出站 × 2
 需要补充的入站 = 目标入站 - 已有入站
 ```
 
@@ -153,9 +155,9 @@ DOWNLOAD_RATE_LIMIT="5000000"
 
 补充下载使用 HTTPS，默认镜像的远端端口是 443，本机源端口由系统临时分配。端口统计规则同时校验连接方向：只计入客户端发往代理端口的请求及代理返回给客户端的响应，避免下载连接的临时端口恰好与代理端口相同而被误计入。
 
-例如某小时出站 30 GB、自然入站 30 GB，目标入站为 42 GB，脚本会额外下载约 12 GB。
+例如某小时出站 30 GB、自然入站 30 GB，目标入站为 60 GB，脚本会额外下载约 30 GB。
 
-补充下载的检查周期是每 60 分钟一次。每个北京时间小时切换时，服务会先检查上一小时的缺口，再记录当前统计源作为新小时基线；只有目标入站量高于当前统计入站量时才下载，下载内容直接写入 `/dev/null`，达到缺口后停止。默认目标是入站达到出站的 1.4 倍，即多 40%。补充下载本身会增加整卡 RX，因此整卡模式下它会减少下一次缺口；端口模式下它不计入代理端口入站，但会作为已完成的补充量计入目标。
+补充下载的检查周期为每个北京时间整点（每 60 分钟一次）。每个北京时间小时切换时，服务会结算上一小时的缺口并立即切换新小时统计；只有目标入站量高于上一小时有效入站量时才在后台异步拉起补充下载，不阻塞每秒限速采样。下载内容直接写入 `/dev/null`，通过批量 URL 复用连接以减少 TLS 握手开销，达到缺口或整轮总超时上限后停止。默认目标是入站达到出站的 2 倍（即多 100%）。从旧版本（`1.333333` 或 `1.4`）升级时会自动一次性迁移为 `2`，并无缝保留当前小时和本月的已有统计。补充下载本身会增加整卡 RX，因此整卡模式下它会自然计入整卡入站；端口模式下它不计入代理端口入站，但会作为已完成的补充量计入目标。
 
 状态面板会显示北京时间当前时间和补充记录，包括上次检查时间、检查结果、本次实际下载量、下次检查时间和累计下载量。也可以直接查看：
 
@@ -178,7 +180,7 @@ sudo journalctl -u adaptive-traffic.service --since '2 hours ago' --no-pager | g
 
 当采样吞吐率低于 `RECOVERY_RATE_MBPS` 并连续达到 `RECOVERY_SECONDS`，阶段计时清零并恢复到 160 Mbps。低流量保活数据不会不断推动脚本降到更低阶段。
 
-`DIRECTION="egress"` 使用 `tc tbf` 限制出站。设置为 `DIRECTION="both"` 时，脚本会创建 `ifb-at`，把入站流量导入后再使用 `tc tbf` 限制。`tc` 是网卡级规则，服务器已有其他 qdisc 或流量整形配置时应先检查，避免规则互相覆盖。
+`DIRECTION="egress"` 仅对出站方向限速，并只按出站速率判定限速阶段。设置为 `DIRECTION="both"` 时，脚本会创建 `ifb-at`，使用固定优先级过滤器把入站流量导入后再同时对出站与入站限速（按单向峰值判定限速阶段）。队列算法默认 `QDISC_TYPE="auto"`，优先使用 `CAKE`，内核不支持时自动回退至 `TBF + FQ/FQ-CoDel`（动态换挡优先使用 `tc qdisc change` 避免清空队列）。`tc` 是网卡级规则，服务器已有其他 qdisc 或流量整形配置时应先检查，避免规则互相覆盖。
 
 ## 补充下载说明
 
@@ -190,7 +192,7 @@ sudo journalctl -u adaptive-traffic.service --since '2 hours ago' --no-pager | g
 5000000 bytes/s × 8 ≈ 40 Mbps
 ```
 
-如果将 `MAX_DOWNLOAD_BYTES_PER_HOUR` 设置为具体数值，达到上限后可能无法完成入站为出站 `1.4` 倍的目标；设置为 `0` 表示不设置每小时补充上限。
+如果将 `MAX_DOWNLOAD_BYTES_PER_HOUR` 设置为具体数值，达到上限后可能无法完成入站为出站 `2` 倍的目标；设置为 `0` 表示不设置每小时补充上限。
 
 ## 查看和卸载
 

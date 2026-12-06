@@ -1,29 +1,53 @@
 #!/usr/bin/env bash
 # Adaptive traffic controller for Linux servers.
-# It monitors /proc/net/dev, applies a staged egress rate with tc, and can
-# optionally fill an hourly inbound target with downloads from a configured URL.
+# It monitors /proc/net/dev, applies staged rate limiting via tc (CAKE or TBF+FQ/FQ-CoDel),
+# and can asynchronously fill an hourly inbound target from a configured URL.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="1.6.3"
+readonly SCRIPT_VERSION="2.0.0"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
 readonly LOG_FILE="$CONFIG_DIR/adaptive-traffic.log"
 readonly PID_FILE="$CONFIG_DIR/adaptive-traffic.pid"
+readonly DOWNLOAD_PID_FILE="$CONFIG_DIR/download.pid"
+readonly DOWNLOAD_STATUS_FILE="$CONFIG_DIR/download.status"
 readonly SERVICE_FILE="/etc/systemd/system/adaptive-traffic.service"
 readonly INSTALL_PATH="/usr/local/bin/adaptive-traffic.sh"
 readonly SHORTCUT_PATH="/usr/local/bin/xs"
 readonly SCRIPT_URL="https://raw.githubusercontent.com/xhpx7301/xiansu/main/adaptive-traffic.sh"
 readonly DOWNLOAD_CHECK_INTERVAL_SECONDS=3600
-readonly DISPLAY_TZ="Asia/Shanghai"
+readonly LOG_MAX_BYTES=5242880
+if [ -f /usr/share/zoneinfo/Asia/Shanghai ]; then
+    readonly DISPLAY_TZ="Asia/Shanghai"
+else
+    readonly DISPLAY_TZ="CST-8"
+fi
 readonly NFT_STATS_TABLE="xs_traffic_stats"
+
 COLOR_OUTPUT=0
 RUN_IFACE=''
+EFFECTIVE_QDISC=''
+ACTIVE_QDISC_LABEL='none'
+IFB_INITIALIZED=0
+DOWNLOAD_WORKER_PID=''
+WORKER_REPORTED_BYTES=0
+SLEEP_PID=''
+CACHED_HOUR_BUCKET=-1
+CACHED_HOUR=''
+CACHED_MONTH=''
 
 log() {
     mkdir -p "$CONFIG_DIR"
+    if [ -f "$LOG_FILE" ]; then
+        local log_size
+        log_size="$(wc -c < "$LOG_FILE" 2>/dev/null || printf '0')"
+        if [[ "$log_size" =~ ^[0-9]+$ ]] && [ "$log_size" -ge "$LOG_MAX_BYTES" ]; then
+            mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+        fi
+    fi
     printf '%s %s\n' "$(date -Is)" "$*" | tee -a "$LOG_FILE"
 }
 
@@ -32,6 +56,70 @@ die() { log "ERROR: $*" >&2; exit 1; }
 need_root() { [ "$(id -u)" -eq 0 ] || die "请以 root 运行"; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+is_uint() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+
+now_epoch_var() {
+    if ! printf -v "$1" '%(%s)T' -1 2>/dev/null; then
+        printf -v "$1" '%s' "$(date +%s)"
+    fi
+}
+
+read_uptime_cs_var() {
+    local up _ sec frac
+    if IFS=$' \t' read -r up _ < /proc/uptime 2>/dev/null && [[ "$up" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        sec="${up%%.*}"
+        if [[ "$up" == *.* ]]; then frac="${up#*.}00"; else frac="00"; fi
+        printf -v "$1" '%d' "$((10#$sec * 100 + 10#${frac:0:2}))"
+    else
+        local ep
+        now_epoch_var ep
+        printf -v "$1" '%d' "$((ep * 100))"
+    fi
+}
+
+beijing_date() {
+    TZ="$DISPLAY_TZ" date "$@"
+}
+
+beijing_hour_month_vars() {
+    local now="$1" bucket
+    bucket=$((now / 3600))
+    if [ "$bucket" -ne "$CACHED_HOUR_BUCKET" ] || [ -z "$CACHED_HOUR" ] || [ -z "$CACHED_MONTH" ]; then
+        IFS=' ' read -r CACHED_HOUR CACHED_MONTH <<< "$(beijing_date -d "@$now" '+%Y%m%d%H %Y%m' 2>/dev/null || beijing_date '+%Y%m%d%H %Y%m')"
+        CACHED_HOUR_BUCKET="$bucket"
+    fi
+    printf -v "$2" '%s' "$CACHED_HOUR"
+    printf -v "$3" '%s' "$CACHED_MONTH"
+}
+
+next_hour_epoch() {
+    local now="$1"
+    printf '%s' "$(((now / 3600 + 1) * 3600))"
+}
+
+load_config_from_file() {
+    local cfg_file="$1"
+    unset IFACE RATE_STAGES RECOVERY_RATE_MBPS RECOVERY_SECONDS DIRECTION QDISC_TYPE \
+        TRAFFIC_STATS_MODE PROXY_PORTS PROXY_PORT DOWNLOAD_ENABLED DOWNLOAD_RX_FRACTION \
+        MAX_DOWNLOAD_BYTES_PER_HOUR DOWNLOAD_URL DOWNLOAD_RATE_LIMIT DOWNLOAD_TIMEOUT_SECONDS
+    # shellcheck disable=SC1090
+    . "$cfg_file"
+    IFACE="${IFACE:-}"
+    RATE_STAGES="${RATE_STAGES:-160:15,80:15,40:0}"
+    RECOVERY_RATE_MBPS="${RECOVERY_RATE_MBPS:-5}"
+    RECOVERY_SECONDS="${RECOVERY_SECONDS:-30}"
+    DIRECTION="${DIRECTION:-egress}"
+    QDISC_TYPE="${QDISC_TYPE:-auto}"
+    TRAFFIC_STATS_MODE="${TRAFFIC_STATS_MODE:-interface}"
+    PROXY_PORTS="${PROXY_PORTS:-${PROXY_PORT:-49912}}"
+    DOWNLOAD_ENABLED="${DOWNLOAD_ENABLED:-true}"
+    DOWNLOAD_RX_FRACTION="${DOWNLOAD_RX_FRACTION:-2}"
+    MAX_DOWNLOAD_BYTES_PER_HOUR="${MAX_DOWNLOAD_BYTES_PER_HOUR:-0}"
+    DOWNLOAD_URL="${DOWNLOAD_URL:-}"
+    DOWNLOAD_RATE_LIMIT="${DOWNLOAD_RATE_LIMIT-5000000}"
+    DOWNLOAD_TIMEOUT_SECONDS="${DOWNLOAD_TIMEOUT_SECONDS:-1800}"
+}
 
 load_config() {
     if [ ! -f "$CONFIG_FILE" ]; then
@@ -46,77 +134,28 @@ RECOVERY_RATE_MBPS=5
 RECOVERY_SECONDS=30
 # egress 只限制出站；both 同时把入站导入 IFB 后限速
 DIRECTION="egress"
+# 队列算法：auto 优先 CAKE，不支持时自动回退至 TBF + FQ/FQ-CoDel；也可指定 cake 或 tbf
+QDISC_TYPE="auto"
 # 是否按小时补充入站流量。默认开启；false 时只统计和限速
 DOWNLOAD_ENABLED=true
 # 统计模式：interface 整卡；port 只统计代理端口的 TCP/UDP 流量
 TRAFFIC_STATS_MODE="interface"
 # 代理监听端口列表；端口模式统计这些端口的 TCP/UDP
 PROXY_PORTS="49912"
-# 目标为：每小时入站比出站多 40%，即入站至少达到出站的 1.4 倍
-DOWNLOAD_RX_FRACTION=1.4
-# 每小时下载上限，0 表示不设上限；不设上限才能在高流量时完成 1.4 倍目标
+# 目标为：每小时入站达到出站的 2 倍（即入站比出站多 100%）
+DOWNLOAD_RX_FRACTION=2
+# 每小时下载上限（字节），0 表示不设上限；不设上限才能在高流量时完成 2 倍目标
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 # 腾讯镜像中的公开 npm 包；可替换为你有权访问的腾讯对象/软件包 URL
-DOWNLOAD_URL="https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz"
+DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
 # 下载请求的速率上限，curl 使用字节/秒；5000000 约等于 40 Mbps
 DOWNLOAD_RATE_LIMIT="5000000"
-# 每轮最多运行的下载秒数，防止异常 URL 长时间阻塞
+# 每轮下载的总超时秒数（按整轮总耗时计算），防止异常 URL 长时间阻塞
 DOWNLOAD_TIMEOUT_SECONDS=1800
 EOF
         log "已创建默认配置：$CONFIG_FILE"
     fi
-    # shellcheck disable=SC1090
-    . "$CONFIG_FILE"
-    IFACE="${IFACE:-}"
-    RATE_STAGES="${RATE_STAGES:-160:15,80:15,40:0}"
-    RECOVERY_RATE_MBPS="${RECOVERY_RATE_MBPS:-5}"
-    RECOVERY_SECONDS="${RECOVERY_SECONDS:-30}"
-    DIRECTION="${DIRECTION:-egress}"
-    TRAFFIC_STATS_MODE="${TRAFFIC_STATS_MODE:-interface}"
-    PROXY_PORTS="${PROXY_PORTS:-${PROXY_PORT:-49912}}"
-    DOWNLOAD_ENABLED="${DOWNLOAD_ENABLED:-true}"
-    DOWNLOAD_RX_FRACTION="${DOWNLOAD_RX_FRACTION:-1.4}"
-    MAX_DOWNLOAD_BYTES_PER_HOUR="${MAX_DOWNLOAD_BYTES_PER_HOUR:-0}"
-    DOWNLOAD_URL="${DOWNLOAD_URL:-}"
-    DOWNLOAD_RATE_LIMIT="${DOWNLOAD_RATE_LIMIT-5000000}"
-    DOWNLOAD_TIMEOUT_SECONDS="${DOWNLOAD_TIMEOUT_SECONDS:-1800}"
-}
-
-validate_config() {
-    [[ "$DIRECTION" == egress || "$DIRECTION" == both ]] || die "DIRECTION 必须是 egress 或 both"
-    [[ "$TRAFFIC_STATS_MODE" == interface || "$TRAFFIC_STATS_MODE" == port ]] || die "TRAFFIC_STATS_MODE 必须是 interface 或 port"
-    valid_port_list "$PROXY_PORTS" || die "PROXY_PORTS 必须是逗号分隔的 1 到 65535 端口"
-    [ "$TRAFFIC_STATS_MODE" != port ] || have nft || die "端口统计模式需要 nftables（nft 命令）"
-    [[ "$RECOVERY_SECONDS" =~ ^[0-9]+$ ]] || die "RECOVERY_SECONDS 必须是整数"
-    [ "$RECOVERY_SECONDS" -gt 0 ] || die "RECOVERY_SECONDS 必须大于 0"
-    awk -v x="$RECOVERY_RATE_MBPS" 'BEGIN { exit !(x >= 0) }' || die "RECOVERY_RATE_MBPS 必须是非负数"
-    [[ "$MAX_DOWNLOAD_BYTES_PER_HOUR" =~ ^[0-9]+$ ]] || die "MAX_DOWNLOAD_BYTES_PER_HOUR 必须是整数"
-    [[ "$DOWNLOAD_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || die "DOWNLOAD_TIMEOUT_SECONDS 必须是整数"
-    awk -v x="$DOWNLOAD_RX_FRACTION" 'BEGIN { exit !(x >= 0 && x <= 10) }' || die "DOWNLOAD_RX_FRACTION 必须在 0 到 10 之间"
-    [ -n "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_ENABLED" != true ] || die "DOWNLOAD_URL 不能为空"
-    local stage rate seconds
-    IFS=',' read -ra stages <<< "$RATE_STAGES"
-    [ "${#stages[@]}" -gt 0 ] || die "RATE_STAGES 不能为空"
-    for stage in "${stages[@]}"; do
-        rate="${stage%%:*}"; seconds="${stage#*:}"
-        [[ "$rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "限速阶段格式错误：$stage"
-        [[ "$seconds" =~ ^[0-9]+$ ]] || die "限速阶段持续时间错误：$stage"
-        awk -v x="$rate" 'BEGIN { exit !(x > 0) }' || die "限速必须大于 0：$stage"
-    done
-}
-
-detect_iface() {
-    if [ -n "$IFACE" ]; then
-        ip link show dev "$IFACE" >/dev/null 2>&1 || die "网卡不存在：$IFACE"
-        printf '%s' "$IFACE"
-        return
-    fi
-    ip route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}'
-}
-
-read_counters() {
-    local iface="$1"
-    awk -v dev="$iface:" '$1 == dev {print $2, $10; found=1} END {if (!found) print "0 0"}' /proc/net/dev
+    load_config_from_file "$CONFIG_FILE"
 }
 
 valid_port_list() {
@@ -131,8 +170,110 @@ valid_port_list() {
     done
 }
 
+valid_url() {
+    local url="$1"
+    [[ "$url" == https://* ]] || return 1
+    [[ "$url" != *[[:space:]]* ]] || return 1
+    [[ "$url" != *"'"* ]] || return 1
+    [[ "$url" != *'"'* ]] || return 1
+    [[ "$url" != *$'\r'* ]] || return 1
+    [[ "$url" != *$'\n'* ]] || return 1
+}
+
+validate_config() {
+    local err=0
+    if [[ "$DIRECTION" != egress && "$DIRECTION" != both ]]; then
+        echo "配置错误：DIRECTION 必须是 egress 或 both" >&2; err=1
+    fi
+    if [[ "$QDISC_TYPE" != auto && "$QDISC_TYPE" != cake && "$QDISC_TYPE" != tbf ]]; then
+        echo "配置错误：QDISC_TYPE 必须是 auto、cake 或 tbf" >&2; err=1
+    fi
+    if [[ "$TRAFFIC_STATS_MODE" != interface && "$TRAFFIC_STATS_MODE" != port ]]; then
+        echo "配置错误：TRAFFIC_STATS_MODE 必须是 interface 或 port" >&2; err=1
+    fi
+    if ! valid_port_list "$PROXY_PORTS"; then
+        echo "配置错误：PROXY_PORTS 必须是逗号分隔且不重复的 1 到 65535 端口" >&2; err=1
+    fi
+    if [ "$TRAFFIC_STATS_MODE" = port ] && ! have nft; then
+        echo "配置错误：端口统计模式需要 nftables（nft 命令）" >&2; err=1
+    fi
+    if [[ "$DOWNLOAD_ENABLED" != true && "$DOWNLOAD_ENABLED" != false ]]; then
+        echo "配置错误：DOWNLOAD_ENABLED 必须是 true 或 false" >&2; err=1
+    fi
+    if ! is_uint "$RECOVERY_SECONDS" || [ "$RECOVERY_SECONDS" -le 0 ]; then
+        echo "配置错误：RECOVERY_SECONDS 必须是大于 0 的整数" >&2; err=1
+    fi
+    if ! [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "配置错误：RECOVERY_RATE_MBPS 必须是非负数字" >&2; err=1
+    fi
+    if ! is_uint "$MAX_DOWNLOAD_BYTES_PER_HOUR"; then
+        echo "配置错误：MAX_DOWNLOAD_BYTES_PER_HOUR 必须是非负整数" >&2; err=1
+    fi
+    if ! is_uint "$DOWNLOAD_TIMEOUT_SECONDS"; then
+        echo "配置错误：DOWNLOAD_TIMEOUT_SECONDS 必须是非负整数" >&2; err=1
+    fi
+    if [ -n "$DOWNLOAD_RATE_LIMIT" ] && ! is_uint "$DOWNLOAD_RATE_LIMIT"; then
+        echo "配置错误：DOWNLOAD_RATE_LIMIT 必须是非负整数或留空" >&2; err=1
+    fi
+    if ! [[ "$DOWNLOAD_RX_FRACTION" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v x="$DOWNLOAD_RX_FRACTION" 'BEGIN { exit !(x >= 0 && x <= 10) }'; then
+        echo "配置错误：DOWNLOAD_RX_FRACTION 必须在 0 到 10 之间" >&2; err=1
+    fi
+    if [ "$DOWNLOAD_ENABLED" = true ]; then
+        if [ -z "$DOWNLOAD_URL" ] || ! valid_url "$DOWNLOAD_URL"; then
+            echo "配置错误：DOWNLOAD_URL 必须是有效的 https:// URL（不含空白或引号）" >&2; err=1
+        fi
+    fi
+    local stage rate seconds
+    local -a stages=()
+    IFS=',' read -ra stages <<< "$RATE_STAGES"
+    if [ "${#stages[@]}" -eq 0 ]; then
+        echo "配置错误：RATE_STAGES 不能为空" >&2; err=1
+    else
+        for stage in "${stages[@]}"; do
+            if [[ "$stage" != *:* ]]; then
+                echo "配置错误：限速阶段格式错误：$stage" >&2; err=1; continue
+            fi
+            rate="${stage%%:*}"; seconds="${stage#*:}"
+            if ! [[ "$rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v x="$rate" 'BEGIN { exit !(x > 0) }'; then
+                echo "配置错误：限速速率必须大于 0：$stage" >&2; err=1
+            fi
+            if ! is_uint "$seconds"; then
+                echo "配置错误：限速阶段持续时间必须是整数：$stage" >&2; err=1
+            fi
+        done
+    fi
+    return "$err"
+}
+
+detect_iface() {
+    if [ -n "$IFACE" ]; then
+        ip link show dev "$IFACE" >/dev/null 2>&1 || { echo "网卡不存在：$IFACE" >&2; return 1; }
+        printf '%s' "$IFACE"
+        return 0
+    fi
+    ip route show default 2>/dev/null | awk 'NR==1 {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}'
+}
+
+read_counters_vars() {
+    local iface="$1" line rest rx tx _
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$line" == "$iface:"* ]]; then
+            rest="${line#*:}"
+            IFS=$' \t' read -r rx _ _ _ _ _ _ _ tx _ <<< "$rest"
+            is_uint "${rx:-}" || rx=0
+            is_uint "${tx:-}" || tx=0
+            printf -v "$2" '%s' "$rx"
+            printf -v "$3" '%s' "$tx"
+            return 0
+        fi
+    done < /proc/net/dev
+    printf -v "$2" '0'
+    printf -v "$3" '0'
+}
+
 port_list_label() {
-    printf '%s' "$PROXY_PORTS" | sed 's/,/, /g'
+    printf '%s' "${PROXY_PORTS//,/, }"
 }
 
 setup_port_counters() {
@@ -154,78 +295,151 @@ setup_port_counters() {
     done
 }
 
-read_port_counter() {
-    local name="$1" value
-    value="$(nft list counter inet "$NFT_STATS_TABLE" "$name" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i == "bytes") {print $(i+1); exit}}')"
-    [[ "$value" =~ ^[0-9]+$ ]] || return 1
-    printf '%s' "$value"
+cleanup_port_counters() {
+    if have nft; then
+        nft delete table inet "$NFT_STATS_TABLE" 2>/dev/null || true
+    fi
 }
 
-read_stats_counters() {
+read_port_counters_vars() {
+    local out rx='' tx=''
+    out="$(nft list table inet "$NFT_STATS_TABLE" 2>/dev/null || true)"
+    [ -n "$out" ] || return 1
+    IFS=' ' read -r rx tx <<< "$(printf '%s\n' "$out" | awk '
+        /counter[[:space:]]+proxy_rx/ { target="rx" }
+        /counter[[:space:]]+proxy_tx/ { target="tx" }
+        /\}/ { target="" }
+        /bytes[[:space:]]+[0-9]+/ {
+            for (i=1; i<NF; i++) if ($i == "bytes") {
+                if (target == "rx") rx=$(i+1)
+                else if (target == "tx") tx=$(i+1)
+            }
+        }
+        END { if (rx != "" && tx != "") print rx, tx }
+    ')"
+    is_uint "${rx:-}" && is_uint "${tx:-}" || return 1
+    printf -v "$1" '%s' "$rx"
+    printf -v "$2" '%s' "$tx"
+}
+
+read_stats_counters_vars() {
     local iface="$1"
     if [ "$TRAFFIC_STATS_MODE" = port ]; then
         local port_rx port_tx estimated
-        port_rx="$(read_port_counter proxy_rx)" || return 1
-        port_tx="$(read_port_counter proxy_tx)" || return 1
-        # 代理转发的远端连接不使用监听端口。客户端双向字节之和近似代理完整链路的各方向流量。
+        read_port_counters_vars port_rx port_tx || return 1
+        # 代理转发的远端连接不使用监听端口，客户端双向字节之和近似代理完整链路的各方向流量。
         estimated=$((port_rx + port_tx))
-        printf '%s %s\n' "$estimated" "$estimated"
+        printf -v "$2" '%s' "$estimated"
+        printf -v "$3" '%s' "$estimated"
     else
-        read_counters "$iface"
+        read_counters_vars "$iface" "$2" "$3"
     fi
 }
 
 stats_identity() {
     local iface="$1"
-    if [ "$TRAFFIC_STATS_MODE" = port ]; then printf 'port:%s:%s' "$iface" "$PROXY_PORTS"; else printf 'interface:%s' "$iface"; fi
+    if [ "$TRAFFIC_STATS_MODE" = port ]; then
+        printf 'port:%s:%s' "$iface" "$PROXY_PORTS"
+    else
+        printf 'interface:%s' "$iface"
+    fi
 }
 
 rate_to_tc() {
     awk -v rate="$1" 'BEGIN { printf "%.3fmbit", rate }'
 }
 
+setup_ifb_ingress() {
+    local iface="$1"
+    if ! ip link show ifb-at >/dev/null 2>&1; then
+        modprobe ifb numifbs=1 2>/dev/null || true
+        ip link add ifb-at type ifb 2>/dev/null || true
+    fi
+    ip link set dev ifb-at up
+    tc qdisc replace dev "$iface" handle ffff: ingress
+    if ! tc filter replace dev "$iface" parent ffff: protocol all pref 1 handle 1 flower action mirred egress redirect dev ifb-at 2>/dev/null; then
+        tc filter del dev "$iface" parent ffff: pref 1 2>/dev/null || true
+        tc filter add dev "$iface" parent ffff: protocol all pref 1 u32 match u32 0 0 action mirred egress redirect dev ifb-at
+    fi
+    IFB_INITIALIZED=1
+}
+
+apply_qdisc_on_dev() {
+    local dev="$1" tc_rate="$2" burst="$3" preferred_leaf=''
+    if [ "$EFFECTIVE_QDISC" = cake ]; then
+        if tc qdisc change dev "$dev" root handle 1: cake bandwidth "$tc_rate" besteffort 2>/dev/null; then
+            ACTIVE_QDISC_LABEL="cake"
+            return 0
+        fi
+        if tc qdisc replace dev "$dev" root handle 1: cake bandwidth "$tc_rate" besteffort 2>/dev/null; then
+            ACTIVE_QDISC_LABEL="cake"
+            return 0
+        fi
+        EFFECTIVE_QDISC="tbf"
+        log "网卡 $dev 不支持 CAKE 队列，自动回退至 TBF + FQ/FQ-CoDel"
+    fi
+
+    if tc qdisc change dev "$dev" root handle 1: tbf rate "$tc_rate" burst "${burst}b" latency 50ms 2>/dev/null; then
+        [ "$ACTIVE_QDISC_LABEL" != none ] || ACTIVE_QDISC_LABEL="tbf"
+        return 0
+    fi
+    tc qdisc replace dev "$dev" root handle 1: tbf rate "$tc_rate" burst "${burst}b" latency 50ms
+    preferred_leaf="$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || true)"
+    if [ "$dev" != ifb-at ] && [ "$preferred_leaf" = fq ]; then
+        if tc qdisc replace dev "$dev" parent 1:1 handle 10: fq 2>/dev/null; then
+            ACTIVE_QDISC_LABEL="tbf+fq"
+            return 0
+        fi
+    fi
+    if tc qdisc replace dev "$dev" parent 1:1 handle 10: fq_codel 2>/dev/null; then
+        ACTIVE_QDISC_LABEL="tbf+fq_codel"
+    elif tc qdisc replace dev "$dev" parent 1:1 handle 10: fq 2>/dev/null; then
+        ACTIVE_QDISC_LABEL="tbf+fq"
+    else
+        ACTIVE_QDISC_LABEL="tbf"
+    fi
+}
+
 apply_rate() {
     local iface="$1" rate="$2"
     local tc_rate burst
     tc_rate="$(rate_to_tc "$rate")"
-    burst="$(awk -v r="$rate" 'BEGIN {b=r*1000000/8/10; if (b<12000)b=12000; if (b>1048576)b=1048576; printf "%d", b}')"
-    tc qdisc replace dev "$iface" root handle 1: tbf rate "$tc_rate" burst "${burst}b" latency 50ms
+    # 最小突发 64 KiB，避免 KVM/云主机虚拟网卡 GSO/TSO 超级包在低速下被 TBF 丢弃。
+    burst="$(awk -v r="$rate" 'BEGIN {b=r*1000000/8/10; if (b<65536) b=65536; if (b>1048576) b=1048576; printf "%d", b}')"
+
+    if [ -z "$EFFECTIVE_QDISC" ]; then
+        if [ "$QDISC_TYPE" = cake ] || [ "$QDISC_TYPE" = auto ]; then
+            modprobe sch_cake 2>/dev/null || true
+            EFFECTIVE_QDISC="cake"
+        else
+            EFFECTIVE_QDISC="tbf"
+        fi
+    fi
+
+    apply_qdisc_on_dev "$iface" "$tc_rate" "$burst"
 
     if [ "$DIRECTION" = both ]; then
-        if ! ip link show ifb-at >/dev/null 2>&1; then
-            modprobe ifb numifbs=1 2>/dev/null || true
-            ip link add ifb-at type ifb 2>/dev/null || true
+        if [ "$IFB_INITIALIZED" -eq 0 ] || ! ip link show ifb-at >/dev/null 2>&1; then
+            setup_ifb_ingress "$iface"
         fi
-        ip link set dev ifb-at up
-        tc qdisc replace dev "$iface" handle ffff: ingress
-        tc filter replace dev "$iface" parent ffff: protocol all flower action mirred egress redirect dev ifb-at
-        tc qdisc replace dev ifb-at root handle 1: tbf rate "$tc_rate" burst "${burst}b" latency 50ms
+        apply_qdisc_on_dev ifb-at "$tc_rate" "$burst"
     fi
 }
 
 cleanup_tc() {
     local iface="$1"
+    [ -n "$iface" ] || return 0
     tc qdisc del dev "$iface" root 2>/dev/null || true
-    if [ "$DIRECTION" = both ]; then
-        tc filter del dev "$iface" parent ffff: 2>/dev/null || true
-        tc qdisc del dev "$iface" ingress 2>/dev/null || true
-        tc qdisc del dev ifb-at root 2>/dev/null || true
-        ip link del ifb-at 2>/dev/null || true
-    fi
-}
-
-cleanup_run() {
-    if [ -n "${RUN_IFACE:-}" ]; then
-        cleanup_tc "$RUN_IFACE"
-    fi
-    state_set CURRENT_RATE none
-    state_set ACTIVE_SECONDS 0
-    rm -f "$PID_FILE"
-    RUN_IFACE=''
+    tc filter del dev "$iface" parent ffff: 2>/dev/null || true
+    tc qdisc del dev "$iface" ingress 2>/dev/null || true
+    tc qdisc del dev ifb-at root 2>/dev/null || true
+    ip link del ifb-at 2>/dev/null || true
+    IFB_INITIALIZED=0
 }
 
 stage_rate() {
     local elapsed="$1" stage rate seconds total=0
+    local -a stages
     IFS=',' read -ra stages <<< "$RATE_STAGES"
     for stage in "${stages[@]}"; do
         rate="${stage%%:*}"; seconds="${stage#*:}"
@@ -238,17 +452,136 @@ stage_rate() {
     printf '%s' "${stages[-1]%%:*}"
 }
 
-state_get() {
-    local key="$1" default="$2"
-    [ -f "$STATE_FILE" ] || { printf '%s' "$default"; return; }
-    awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/, ""); print; found=1; exit} END {if (!found) exit 1}' "$STATE_FILE" 2>/dev/null || printf '%s' "$default"
+state_init_defaults() {
+    ST_STATS_SCHEMA=0
+    ST_STATS_IDENTITY=''
+    ST_CURRENT_RATE='none'
+    ST_ACTIVE_QDISC='none'
+    ST_ACTIVE_SECONDS=0
+    ST_LAST_STATS_RX=0
+    ST_LAST_STATS_TX=0
+    ST_HOUR=0
+    ST_HOUR_START_EPOCH=0
+    ST_HOUR_ACCUM_RX=0
+    ST_HOUR_ACCUM_TX=0
+    ST_HOUR_DOWNLOAD_BYTES=0
+    ST_MONTH=0
+    ST_MONTH_START_EPOCH=0
+    ST_MONTH_ACCUM_RX=0
+    ST_MONTH_ACCUM_TX=0
+    ST_MONTH_DOWNLOAD_BYTES=0
+    ST_MONTH_DOWNLOAD_CHECKS=0
+    ST_DOWNLOAD_LAST_STATUS='未检查'
+    ST_DOWNLOAD_LAST_DEFICIT_BYTES=0
+    ST_DOWNLOAD_LAST_BYTES=0
+    ST_DOWNLOAD_LAST_CHECK_EPOCH=0
+    ST_DOWNLOAD_LAST_FINISHED_EPOCH=0
+    ST_DOWNLOAD_LAST_CHECK_HOUR=''
+    ST_DOWNLOAD_TOTAL_BYTES=0
+    ST_DOWNLOAD_NEXT_CHECK_EPOCH=0
+    # 兼容 v1.6.x 旧状态字段，用于无缝迁移
+    ST_LEGACY_HOUR_START_RX=0
+    ST_LEGACY_HOUR_START_TX=0
+    ST_LEGACY_MONTH_START_RX=0
+    ST_LEGACY_MONTH_START_TX=0
 }
 
-state_set() {
-    local key="$1" value="$2" tmp
+state_load_all() {
+    state_init_defaults
+    [ -f "$STATE_FILE" ] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+            STATS_SCHEMA) ST_STATS_SCHEMA="$v" ;;
+            STATS_IDENTITY) ST_STATS_IDENTITY="$v" ;;
+            CURRENT_RATE) ST_CURRENT_RATE="$v" ;;
+            ACTIVE_QDISC) ST_ACTIVE_QDISC="$v" ;;
+            ACTIVE_SECONDS) ST_ACTIVE_SECONDS="$v" ;;
+            LAST_STATS_RX) ST_LAST_STATS_RX="$v" ;;
+            LAST_STATS_TX) ST_LAST_STATS_TX="$v" ;;
+            HOUR) ST_HOUR="$v" ;;
+            HOUR_START_EPOCH) ST_HOUR_START_EPOCH="$v" ;;
+            HOUR_ACCUM_RX) ST_HOUR_ACCUM_RX="$v" ;;
+            HOUR_ACCUM_TX) ST_HOUR_ACCUM_TX="$v" ;;
+            HOUR_DOWNLOAD_BYTES) ST_HOUR_DOWNLOAD_BYTES="$v" ;;
+            MONTH) ST_MONTH="$v" ;;
+            MONTH_START_EPOCH) ST_MONTH_START_EPOCH="$v" ;;
+            MONTH_ACCUM_RX) ST_MONTH_ACCUM_RX="$v" ;;
+            MONTH_ACCUM_TX) ST_MONTH_ACCUM_TX="$v" ;;
+            MONTH_DOWNLOAD_BYTES) ST_MONTH_DOWNLOAD_BYTES="$v" ;;
+            MONTH_DOWNLOAD_CHECKS) ST_MONTH_DOWNLOAD_CHECKS="$v" ;;
+            DOWNLOAD_LAST_STATUS) ST_DOWNLOAD_LAST_STATUS="$v" ;;
+            DOWNLOAD_LAST_DEFICIT_BYTES) ST_DOWNLOAD_LAST_DEFICIT_BYTES="$v" ;;
+            DOWNLOAD_LAST_BYTES) ST_DOWNLOAD_LAST_BYTES="$v" ;;
+            DOWNLOAD_LAST_CHECK_EPOCH) ST_DOWNLOAD_LAST_CHECK_EPOCH="$v" ;;
+            DOWNLOAD_LAST_FINISHED_EPOCH) ST_DOWNLOAD_LAST_FINISHED_EPOCH="$v" ;;
+            DOWNLOAD_LAST_CHECK_HOUR) ST_DOWNLOAD_LAST_CHECK_HOUR="$v" ;;
+            DOWNLOAD_TOTAL_BYTES) ST_DOWNLOAD_TOTAL_BYTES="$v" ;;
+            DOWNLOAD_NEXT_CHECK_EPOCH) ST_DOWNLOAD_NEXT_CHECK_EPOCH="$v" ;;
+            HOUR_START_RX) ST_LEGACY_HOUR_START_RX="$v" ;;
+            HOUR_START_TX) ST_LEGACY_HOUR_START_TX="$v" ;;
+            MONTH_START_RX) ST_LEGACY_MONTH_START_RX="$v" ;;
+            MONTH_START_TX) ST_LEGACY_MONTH_START_TX="$v" ;;
+        esac
+    done < "$STATE_FILE"
+
+    is_uint "$ST_STATS_SCHEMA" || ST_STATS_SCHEMA=0
+    is_uint "$ST_ACTIVE_SECONDS" || ST_ACTIVE_SECONDS=0
+    is_uint "$ST_LAST_STATS_RX" || ST_LAST_STATS_RX=0
+    is_uint "$ST_LAST_STATS_TX" || ST_LAST_STATS_TX=0
+    is_uint "$ST_HOUR_START_EPOCH" || ST_HOUR_START_EPOCH=0
+    is_uint "$ST_HOUR_ACCUM_RX" || ST_HOUR_ACCUM_RX=0
+    is_uint "$ST_HOUR_ACCUM_TX" || ST_HOUR_ACCUM_TX=0
+    is_uint "$ST_HOUR_DOWNLOAD_BYTES" || ST_HOUR_DOWNLOAD_BYTES=0
+    is_uint "$ST_MONTH_START_EPOCH" || ST_MONTH_START_EPOCH=0
+    is_uint "$ST_MONTH_ACCUM_RX" || ST_MONTH_ACCUM_RX=0
+    is_uint "$ST_MONTH_ACCUM_TX" || ST_MONTH_ACCUM_TX=0
+    is_uint "$ST_MONTH_DOWNLOAD_BYTES" || ST_MONTH_DOWNLOAD_BYTES=0
+    is_uint "$ST_MONTH_DOWNLOAD_CHECKS" || ST_MONTH_DOWNLOAD_CHECKS=0
+    is_uint "$ST_DOWNLOAD_LAST_DEFICIT_BYTES" || ST_DOWNLOAD_LAST_DEFICIT_BYTES=0
+    is_uint "$ST_DOWNLOAD_LAST_BYTES" || ST_DOWNLOAD_LAST_BYTES=0
+    is_uint "$ST_DOWNLOAD_LAST_CHECK_EPOCH" || ST_DOWNLOAD_LAST_CHECK_EPOCH=0
+    is_uint "$ST_DOWNLOAD_LAST_FINISHED_EPOCH" || ST_DOWNLOAD_LAST_FINISHED_EPOCH=0
+    is_uint "$ST_DOWNLOAD_TOTAL_BYTES" || ST_DOWNLOAD_TOTAL_BYTES=0
+    is_uint "$ST_DOWNLOAD_NEXT_CHECK_EPOCH" || ST_DOWNLOAD_NEXT_CHECK_EPOCH=0
+    is_uint "$ST_LEGACY_HOUR_START_RX" || ST_LEGACY_HOUR_START_RX=0
+    is_uint "$ST_LEGACY_HOUR_START_TX" || ST_LEGACY_HOUR_START_TX=0
+    is_uint "$ST_LEGACY_MONTH_START_RX" || ST_LEGACY_MONTH_START_RX=0
+    is_uint "$ST_LEGACY_MONTH_START_TX" || ST_LEGACY_MONTH_START_TX=0
+}
+
+state_save_all() {
+    local tmp
     mkdir -p "$CONFIG_DIR"
     tmp="$(mktemp "$CONFIG_DIR/state.XXXXXX")"
-    if [ -f "$STATE_FILE" ]; then awk -F= -v k="$key" -v v="$value" '$1 != k {print} $1 == k {print k "=" v; found=1} END {if (!found) print k "=" v}' "$STATE_FILE" > "$tmp"; else printf '%s=%s\n' "$key" "$value" > "$tmp"; fi
+    cat > "$tmp" <<EOF
+STATS_SCHEMA=2
+STATS_IDENTITY=$ST_STATS_IDENTITY
+CURRENT_RATE=$ST_CURRENT_RATE
+ACTIVE_QDISC=$ST_ACTIVE_QDISC
+ACTIVE_SECONDS=$ST_ACTIVE_SECONDS
+LAST_STATS_RX=$ST_LAST_STATS_RX
+LAST_STATS_TX=$ST_LAST_STATS_TX
+HOUR=$ST_HOUR
+HOUR_START_EPOCH=$ST_HOUR_START_EPOCH
+HOUR_ACCUM_RX=$ST_HOUR_ACCUM_RX
+HOUR_ACCUM_TX=$ST_HOUR_ACCUM_TX
+HOUR_DOWNLOAD_BYTES=$ST_HOUR_DOWNLOAD_BYTES
+MONTH=$ST_MONTH
+MONTH_START_EPOCH=$ST_MONTH_START_EPOCH
+MONTH_ACCUM_RX=$ST_MONTH_ACCUM_RX
+MONTH_ACCUM_TX=$ST_MONTH_ACCUM_TX
+MONTH_DOWNLOAD_BYTES=$ST_MONTH_DOWNLOAD_BYTES
+MONTH_DOWNLOAD_CHECKS=$ST_MONTH_DOWNLOAD_CHECKS
+DOWNLOAD_LAST_STATUS=$ST_DOWNLOAD_LAST_STATUS
+DOWNLOAD_LAST_DEFICIT_BYTES=$ST_DOWNLOAD_LAST_DEFICIT_BYTES
+DOWNLOAD_LAST_BYTES=$ST_DOWNLOAD_LAST_BYTES
+DOWNLOAD_LAST_CHECK_EPOCH=$ST_DOWNLOAD_LAST_CHECK_EPOCH
+DOWNLOAD_LAST_FINISHED_EPOCH=$ST_DOWNLOAD_LAST_FINISHED_EPOCH
+DOWNLOAD_LAST_CHECK_HOUR=$ST_DOWNLOAD_LAST_CHECK_HOUR
+DOWNLOAD_TOTAL_BYTES=$ST_DOWNLOAD_TOTAL_BYTES
+DOWNLOAD_NEXT_CHECK_EPOCH=$ST_DOWNLOAD_NEXT_CHECK_EPOCH
+EOF
     mv "$tmp" "$STATE_FILE"
 }
 
@@ -284,8 +617,8 @@ format_rate_stages() {
 
 format_time() {
     local epoch="${1:-0}"
-    if [[ "$epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt 0 ]; then
-        TZ="$DISPLAY_TZ" date -d "@$epoch" '+%m-%d %H:%M' 2>/dev/null || printf '%s' '-'
+    if is_uint "$epoch" && [ "$epoch" -gt 0 ]; then
+        beijing_date -d "@$epoch" '+%m-%d %H:%M' 2>/dev/null || printf '%s' '-'
     else
         printf '%s' '-'
     fi
@@ -293,21 +626,318 @@ format_time() {
 
 format_full_time() {
     local epoch="${1:-0}"
-    if [[ "$epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt 0 ]; then
-        TZ="$DISPLAY_TZ" date -d "@$epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' '-'
+    if is_uint "$epoch" && [ "$epoch" -gt 0 ]; then
+        beijing_date -d "@$epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' '-'
     else
         printf '%s' '-'
     fi
 }
 
-beijing_date() {
-    TZ="$DISPLAY_TZ" date "$@"
+calc_deficit_bytes() {
+    local hour_rx="$1" hour_tx="$2" hour_dl="$3" effective_rx target deficit
+    if [ "$TRAFFIC_STATS_MODE" = port ]; then
+        effective_rx=$((hour_rx + hour_dl))
+    else
+        effective_rx="$hour_rx"
+    fi
+    target="$(awk -v tx="$hour_tx" -v fraction="$DOWNLOAD_RX_FRACTION" 'BEGIN {printf "%.0f", tx*fraction}')"
+    deficit=$((target - effective_rx))
+    [ "$deficit" -gt 0 ] || deficit=0
+    if [ "$MAX_DOWNLOAD_BYTES_PER_HOUR" -gt 0 ] && [ "$deficit" -gt "$MAX_DOWNLOAD_BYTES_PER_HOUR" ]; then
+        deficit="$MAX_DOWNLOAD_BYTES_PER_HOUR"
+    fi
+    printf '%s' "$deficit"
+}
+
+write_worker_status() {
+    local status="$1" downloaded="$2" deficit="$3" finished="$4" tmp
+    mkdir -p "$CONFIG_DIR"
+    tmp="$(mktemp "$CONFIG_DIR/dlstatus.XXXXXX")"
+    cat > "$tmp" <<EOF
+WORKER_STATUS=$status
+WORKER_DOWNLOADED=$downloaded
+WORKER_DEFICIT=$deficit
+WORKER_FINISHED_EPOCH=$finished
+EOF
+    mv "$tmp" "$DOWNLOAD_STATUS_FILE"
+}
+
+read_worker_status() {
+    W_STATUS=''
+    W_DOWNLOADED=0
+    W_DEFICIT=0
+    W_FINISHED_EPOCH=0
+    [ -f "$DOWNLOAD_STATUS_FILE" ] || return 1
+    local k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+            WORKER_STATUS) W_STATUS="$v" ;;
+            WORKER_DOWNLOADED) W_DOWNLOADED="$v" ;;
+            WORKER_DEFICIT) W_DEFICIT="$v" ;;
+            WORKER_FINISHED_EPOCH) W_FINISHED_EPOCH="$v" ;;
+        esac
+    done < "$DOWNLOAD_STATUS_FILE"
+    is_uint "$W_DOWNLOADED" || W_DOWNLOADED=0
+    is_uint "$W_DEFICIT" || W_DEFICIT=0
+    is_uint "$W_FINISHED_EPOCH" || W_FINISHED_EPOCH=0
+    return 0
+}
+
+run_download_worker() {
+    local deficit="$1" target_hour="$2"
+    local downloaded=0 unit_bytes=0 batch=1 max_batch=50 round_start round_deadline now remaining_time
+    local escaped_url batch_cfg batch_out batch_err curl_pid='' curl_ok=0 got=0 failed=0 timed_out=0 final_status err_msg i
+    local -a curl_args
+
+    batch_cfg="$(mktemp "$CONFIG_DIR/curlcfg.XXXXXX")"
+    batch_out="$(mktemp "$CONFIG_DIR/curlout.XXXXXX")"
+    batch_err="$(mktemp "$CONFIG_DIR/curlerr.XXXXXX")"
+
+    worker_cleanup() {
+        if [ -n "${curl_pid:-}" ]; then
+            kill -TERM "$curl_pid" 2>/dev/null || true
+            wait "$curl_pid" 2>/dev/null || true
+        fi
+        rm -f "$batch_cfg" "$batch_out" "$batch_err"
+    }
+    trap worker_cleanup EXIT
+    trap 'exit 143' INT TERM
+
+    escaped_url="${DOWNLOAD_URL//\\/\\\\}"
+    escaped_url="${escaped_url//\"/\\\"}"
+
+    now_epoch_var round_start
+    round_deadline=0
+    if [ "$DOWNLOAD_TIMEOUT_SECONDS" -gt 0 ]; then
+        round_deadline=$((round_start + DOWNLOAD_TIMEOUT_SECONDS))
+    fi
+
+    write_worker_status "下载中" 0 "$deficit" 0
+    log "小时 ${target_hour} 目标缺口：${deficit} bytes，异步开始下载：$DOWNLOAD_URL"
+
+    while [ "$deficit" -gt 0 ]; do
+        now_epoch_var now
+        remaining_time=0
+        if [ "$round_deadline" -gt 0 ]; then
+            remaining_time=$((round_deadline - now))
+            if [ "$remaining_time" -le 0 ]; then
+                timed_out=1
+                log "补充下载达到单轮总超时上限（${DOWNLOAD_TIMEOUT_SECONDS}s），结束本轮"
+                break
+            fi
+        fi
+
+        if [ "$unit_bytes" -gt 0 ]; then
+            batch=$((deficit / unit_bytes))
+            [ "$batch" -ge 1 ] || batch=1
+            local bytes_cap_batch=$((33554432 / unit_bytes))
+            [ "$bytes_cap_batch" -ge 1 ] || bytes_cap_batch=1
+            [ "$batch" -le "$bytes_cap_batch" ] || batch="$bytes_cap_batch"
+            [ "$batch" -le "$max_batch" ] || batch="$max_batch"
+        else
+            batch=1
+        fi
+
+        : > "$batch_cfg"
+        for ((i = 0; i < batch; i++)); do
+            printf 'url = "%s"\noutput = "/dev/null"\n' "$escaped_url" >> "$batch_cfg"
+        done
+
+        curl_args=(-fL --retry 2 --connect-timeout 15 -sS -w '%{size_download}\n')
+        [ "$remaining_time" -gt 0 ] && curl_args+=(--max-time "$remaining_time")
+        [ -n "$DOWNLOAD_RATE_LIMIT" ] && [ "$DOWNLOAD_RATE_LIMIT" -gt 0 ] && curl_args+=(--limit-rate "$DOWNLOAD_RATE_LIMIT")
+
+        curl "${curl_args[@]}" -K "$batch_cfg" > "$batch_out" 2>"$batch_err" &
+        curl_pid=$!
+        if wait "$curl_pid"; then curl_ok=1; else curl_ok=0; fi
+        curl_pid=""
+
+        got="$(awk '{if ($1 ~ /^[0-9]+([.][0-9]+)?$/) s+=$1} END {printf "%.0f", s+0}' "$batch_out" 2>/dev/null || printf '0')"
+        is_uint "$got" || got=0
+        if [ "$got" -gt 0 ]; then
+            downloaded=$((downloaded + got))
+            if [ "$got" -ge "$deficit" ]; then
+                deficit=0
+            else
+                deficit=$((deficit - got))
+            fi
+            if [ "$unit_bytes" -eq 0 ] && [ "$curl_ok" -eq 1 ]; then
+                unit_bytes=$((got / batch))
+                [ "$unit_bytes" -ge 1 ] || unit_bytes=1
+            fi
+            write_worker_status "下载中" "$downloaded" "$deficit" 0
+        fi
+
+        if [ "$curl_ok" -eq 0 ]; then
+            now_epoch_var now
+            if [ "$round_deadline" -gt 0 ] && [ "$now" -ge "$round_deadline" ]; then
+                timed_out=1
+                log "补充下载达到单轮总超时上限（${DOWNLOAD_TIMEOUT_SECONDS}s），结束本轮"
+            else
+                failed=1
+                err_msg="$(head -n 1 "$batch_err" 2>/dev/null || true)"
+                log "下载失败（${err_msg:-curl 返回错误}），下一小时重试"
+            fi
+            break
+        fi
+        [ "$got" -gt 0 ] || break
+    done
+
+    now_epoch_var now
+    if [ "$deficit" -le 0 ]; then
+        final_status="已完成"
+    elif [ "$failed" -eq 1 ]; then
+        final_status="失败"
+    elif [ "$timed_out" -eq 1 ]; then
+        final_status="部分完成"
+    else
+        final_status="部分完成"
+    fi
+    write_worker_status "$final_status" "$downloaded" "$deficit" "$now"
+    log "本轮下载结束（${final_status}），实收 ${downloaded} bytes，剩余缺口：${deficit} bytes"
+}
+
+sync_worker_progress() {
+    local inc
+    read_worker_status || return 1
+    if [ "$W_DOWNLOADED" -gt "$WORKER_REPORTED_BYTES" ]; then
+        inc=$((W_DOWNLOADED - WORKER_REPORTED_BYTES))
+        WORKER_REPORTED_BYTES="$W_DOWNLOADED"
+        ST_DOWNLOAD_LAST_BYTES="$W_DOWNLOADED"
+        ST_HOUR_DOWNLOAD_BYTES=$((ST_HOUR_DOWNLOAD_BYTES + inc))
+        ST_MONTH_DOWNLOAD_BYTES=$((ST_MONTH_DOWNLOAD_BYTES + inc))
+        ST_DOWNLOAD_TOTAL_BYTES=$((ST_DOWNLOAD_TOTAL_BYTES + inc))
+        return 0
+    fi
+    return 1
+}
+
+poll_download_worker() {
+    [ -n "$DOWNLOAD_WORKER_PID" ] || return 1
+    local changed=0 now
+    if sync_worker_progress; then
+        changed=1
+    fi
+    if ! kill -0 "$DOWNLOAD_WORKER_PID" 2>/dev/null; then
+        wait "$DOWNLOAD_WORKER_PID" 2>/dev/null || true
+        DOWNLOAD_WORKER_PID=''
+        rm -f "$DOWNLOAD_PID_FILE"
+        if sync_worker_progress; then
+            changed=1
+        fi
+        if read_worker_status; then
+            if [ -n "$W_STATUS" ] && [ "$W_STATUS" != "下载中" ]; then
+                ST_DOWNLOAD_LAST_STATUS="$W_STATUS"
+            else
+                ST_DOWNLOAD_LAST_STATUS="失败"
+            fi
+            if [ "$W_FINISHED_EPOCH" -gt 0 ]; then
+                ST_DOWNLOAD_LAST_FINISHED_EPOCH="$W_FINISHED_EPOCH"
+            else
+                now_epoch_var now
+                ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+            fi
+        else
+            ST_DOWNLOAD_LAST_STATUS="失败"
+            now_epoch_var now
+            ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+        fi
+        WORKER_REPORTED_BYTES=0
+        state_save_all
+        return 0
+    fi
+    [ "$changed" -eq 1 ] && return 0 || return 1
+}
+
+stop_download_worker() {
+    [ -n "$DOWNLOAD_WORKER_PID" ] || return 0
+    if kill -0 "$DOWNLOAD_WORKER_PID" 2>/dev/null; then
+        kill -TERM "$DOWNLOAD_WORKER_PID" 2>/dev/null || true
+        local i
+        for i in 1 2 3 4 5 6; do
+            kill -0 "$DOWNLOAD_WORKER_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        if kill -0 "$DOWNLOAD_WORKER_PID" 2>/dev/null; then
+            kill -KILL "$DOWNLOAD_WORKER_PID" 2>/dev/null || true
+        fi
+    fi
+    wait "$DOWNLOAD_WORKER_PID" 2>/dev/null || true
+    sync_worker_progress || true
+    if [ "$ST_DOWNLOAD_LAST_STATUS" = "下载中" ]; then
+        ST_DOWNLOAD_LAST_STATUS="已中断"
+        now_epoch_var ST_DOWNLOAD_LAST_FINISHED_EPOCH
+    fi
+    DOWNLOAD_WORKER_PID=''
+    WORKER_REPORTED_BYTES=0
+    rm -f "$DOWNLOAD_PID_FILE"
+}
+
+trigger_hourly_check() {
+    local target_hour="$1" prev_hour_rx="$2" prev_hour_tx="$3" prev_hour_dl="$4" now="$5"
+    local deficit
+
+    ST_DOWNLOAD_LAST_CHECK_EPOCH="$now"
+    ST_DOWNLOAD_LAST_CHECK_HOUR="$target_hour"
+    ST_MONTH_DOWNLOAD_CHECKS=$((ST_MONTH_DOWNLOAD_CHECKS + 1))
+
+    if [ "$DOWNLOAD_ENABLED" != true ]; then
+        ST_DOWNLOAD_LAST_DEFICIT_BYTES=0
+        ST_DOWNLOAD_LAST_BYTES=0
+        ST_DOWNLOAD_LAST_STATUS="已关闭"
+        ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+        return 0
+    fi
+
+    if [ -n "$DOWNLOAD_WORKER_PID" ] && kill -0 "$DOWNLOAD_WORKER_PID" 2>/dev/null; then
+        log "小时 ${target_hour} 到达检查点，但上一轮补充下载仍在进行中，跳过重复启动"
+        return 0
+    fi
+
+    deficit="$(calc_deficit_bytes "$prev_hour_rx" "$prev_hour_tx" "$prev_hour_dl")"
+    ST_DOWNLOAD_LAST_DEFICIT_BYTES="$deficit"
+    ST_DOWNLOAD_LAST_BYTES=0
+
+    if [ "$deficit" -le 0 ]; then
+        ST_DOWNLOAD_LAST_STATUS="无缺口"
+        ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+        return 0
+    fi
+
+    rm -f "$DOWNLOAD_STATUS_FILE"
+    WORKER_REPORTED_BYTES=0
+    ST_DOWNLOAD_LAST_STATUS="下载中"
+    state_save_all
+    run_download_worker "$deficit" "$target_hour" &
+    DOWNLOAD_WORKER_PID=$!
+    printf '%s\n' "$DOWNLOAD_WORKER_PID" > "$DOWNLOAD_PID_FILE"
+}
+
+cleanup_run() {
+    if [ -n "${SLEEP_PID:-}" ]; then
+        kill -TERM "$SLEEP_PID" 2>/dev/null || true
+    fi
+    stop_download_worker
+    if [ -n "${RUN_IFACE:-}" ]; then
+        cleanup_tc "$RUN_IFACE"
+    fi
+    ST_CURRENT_RATE="none"
+    ST_ACTIVE_QDISC="none"
+    ST_ACTIVE_SECONDS=0
+    state_save_all 2>/dev/null || true
+    rm -f "$PID_FILE" "$DOWNLOAD_PID_FILE"
+    RUN_IFACE=''
 }
 
 show_dashboard() {
     load_config
-    local iface service_state hour month beijing_now state_hour state_month rx_base tx_base rx tx hour_rx hour_tx business_hour_rx target gap ratio rate rate_label active_seconds download_state direction_text service_color download_color gap_color download_status download_last_deficit download_last_bytes download_last_check download_next_check download_total_bytes month_rx_base month_tx_base month_rx month_tx business_month_rx month_target month_gap month_download_bytes hour_download_bytes month_checks month_start_epoch month_start_time effective_hour_rx effective_month_rx
+    state_load_all
+    local iface service_state now hour month beijing_now rx=0 tx=0 live_drx=0 live_dtx=0
+    local hour_rx hour_tx month_rx month_tx business_hour_rx business_month_rx effective_hour_rx effective_month_rx
+    local target gap ratio month_target month_gap rate_label qdisc_label direction_text
+    local service_color download_color download_state gap_color month_start_time
     local blue='' green='' yellow='' cyan='' dim='' reset=''
+
     if [ "$COLOR_OUTPUT" -eq 1 ] || [ -t 1 ]; then
         blue=$'\033[94m'; green=$'\033[92m'; yellow=$'\033[93m'; cyan=$'\033[96m'
         dim=$'\033[92m'; reset=$'\033[0m'
@@ -317,44 +947,58 @@ show_dashboard() {
     [ -n "$iface" ] || iface="unknown"
     service_state="$(systemctl is-active adaptive-traffic.service 2>/dev/null || true)"
     [ -n "$service_state" ] || service_state="inactive"
-    hour="$(beijing_date +%Y%m%d%H)"
-    month="$(beijing_date +%Y%m)"
-    beijing_now="$(beijing_date '+%Y-%m-%d %H:%M:%S')"
-    state_hour="$(state_get HOUR 0)"
-    state_month="$(state_get MONTH 0)"
-    IFS=' ' read -r rx tx <<< "$(read_stats_counters "$iface" 2>/dev/null || printf '0 0')"
-    rx="${rx:-0}"; tx="${tx:-0}"
-    rx_base="$(state_get HOUR_START_RX 0)"
-    tx_base="$(state_get HOUR_START_TX 0)"
-    hour_download_bytes="$(state_get HOUR_DOWNLOAD_BYTES 0)"
-    month_download_bytes="$(state_get MONTH_DOWNLOAD_BYTES 0)"
-    [[ "$hour_download_bytes" =~ ^[0-9]+$ ]] || hour_download_bytes=0
-    [[ "$month_download_bytes" =~ ^[0-9]+$ ]] || month_download_bytes=0
-    if [ "$state_hour" = "$hour" ]; then
-        hour_rx=$((rx - rx_base)); hour_tx=$((tx - tx_base))
-        [ "$hour_rx" -ge 0 ] || hour_rx=0
-        [ "$hour_tx" -ge 0 ] || hour_tx=0
-    else
-        hour_rx=0; hour_tx=0
+    now_epoch_var now
+    beijing_hour_month_vars "$now" hour month
+    beijing_now="$(beijing_date -d "@$now" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || beijing_date '+%Y-%m-%d %H:%M:%S')"
+
+    if [ "$iface" != unknown ]; then
+        read_stats_counters_vars "$iface" rx tx 2>/dev/null || { rx=0; tx=0; }
     fi
-    month_rx_base="$(state_get MONTH_START_RX 0)"
-    month_tx_base="$(state_get MONTH_START_TX 0)"
-    if [ "$state_month" = "$month" ]; then
-        month_rx=$((rx - month_rx_base)); month_tx=$((tx - month_tx_base))
-        [ "$month_rx" -ge 0 ] || month_rx=0
-        [ "$month_tx" -ge 0 ] || month_tx=0
+
+    local cur_identity
+    cur_identity="$(stats_identity "$iface")"
+
+    if [ "$ST_STATS_SCHEMA" -ge 2 ] && [ "$ST_STATS_IDENTITY" = "$cur_identity" ]; then
+        if [ "$rx" -ge "$ST_LAST_STATS_RX" ]; then live_drx=$((rx - ST_LAST_STATS_RX)); else live_drx="$rx"; fi
+        if [ "$tx" -ge "$ST_LAST_STATS_TX" ]; then live_dtx=$((tx - ST_LAST_STATS_TX)); else live_dtx="$tx"; fi
+        if [ "$ST_HOUR" = "$hour" ]; then
+            hour_rx=$((ST_HOUR_ACCUM_RX + live_drx))
+            hour_tx=$((ST_HOUR_ACCUM_TX + live_dtx))
+        else
+            hour_rx=0; hour_tx=0; ST_HOUR_DOWNLOAD_BYTES=0
+        fi
+        if [ "$ST_MONTH" = "$month" ]; then
+            month_rx=$((ST_MONTH_ACCUM_RX + live_drx))
+            month_tx=$((ST_MONTH_ACCUM_TX + live_dtx))
+        else
+            month_rx=0; month_tx=0; ST_MONTH_DOWNLOAD_BYTES=0
+        fi
     else
-        month_rx=0; month_tx=0
+        # 兼容 v1.6.x 状态文件在升级后尚未重启前的展示
+        if [ "$ST_HOUR" = "$hour" ]; then
+            hour_rx=$((rx - ST_LEGACY_HOUR_START_RX)); [ "$hour_rx" -ge 0 ] || hour_rx=0
+            hour_tx=$((tx - ST_LEGACY_HOUR_START_TX)); [ "$hour_tx" -ge 0 ] || hour_tx=0
+        else
+            hour_rx=0; hour_tx=0; ST_HOUR_DOWNLOAD_BYTES=0
+        fi
+        if [ "$ST_MONTH" = "$month" ]; then
+            month_rx=$((rx - ST_LEGACY_MONTH_START_RX)); [ "$month_rx" -ge 0 ] || month_rx=0
+            month_tx=$((tx - ST_LEGACY_MONTH_START_TX)); [ "$month_tx" -ge 0 ] || month_tx=0
+        else
+            month_rx=0; month_tx=0; ST_MONTH_DOWNLOAD_BYTES=0
+        fi
     fi
+
     if [ "$TRAFFIC_STATS_MODE" = port ]; then
         business_hour_rx="$hour_rx"; business_month_rx="$month_rx"
-        effective_hour_rx=$((hour_rx + hour_download_bytes))
-        effective_month_rx=$((month_rx + month_download_bytes))
+        effective_hour_rx=$((hour_rx + ST_HOUR_DOWNLOAD_BYTES))
+        effective_month_rx=$((month_rx + ST_MONTH_DOWNLOAD_BYTES))
     else
-        business_hour_rx=$((hour_rx - hour_download_bytes)); [ "$business_hour_rx" -ge 0 ] || business_hour_rx=0
-        business_month_rx=$((month_rx - month_download_bytes)); [ "$business_month_rx" -ge 0 ] || business_month_rx=0
+        business_hour_rx=$((hour_rx - ST_HOUR_DOWNLOAD_BYTES)); [ "$business_hour_rx" -ge 0 ] || business_hour_rx=0
+        business_month_rx=$((month_rx - ST_MONTH_DOWNLOAD_BYTES)); [ "$business_month_rx" -ge 0 ] || business_month_rx=0
         effective_hour_rx="$hour_rx"; effective_month_rx="$month_rx"
     fi
+
     month_target="$(awk -v tx="$month_tx" -v fraction="$DOWNLOAD_RX_FRACTION" 'BEGIN {printf "%.0f", tx*fraction}')"
     month_gap=$((month_target - effective_month_rx)); [ "$month_gap" -gt 0 ] || month_gap=0
     target="$(awk -v tx="$hour_tx" -v fraction="$DOWNLOAD_RX_FRACTION" 'BEGIN {printf "%.0f", tx*fraction}')"
@@ -364,139 +1008,55 @@ show_dashboard() {
     else
         ratio="--"
     fi
-    rate="$(state_get CURRENT_RATE none)"
-    active_seconds="$(state_get ACTIVE_SECONDS 0)"
-    download_status="$(state_get DOWNLOAD_LAST_STATUS 未检查)"
-    download_last_deficit="$(state_get DOWNLOAD_LAST_DEFICIT_BYTES 0)"
-    download_last_bytes="$(state_get DOWNLOAD_LAST_BYTES 0)"
-    download_last_check="$(state_get DOWNLOAD_LAST_CHECK_EPOCH 0)"
-    download_next_check="$(state_get DOWNLOAD_NEXT_CHECK_EPOCH 0)"
-    download_total_bytes="$(state_get DOWNLOAD_TOTAL_BYTES 0)"
-    month_checks="$(state_get MONTH_DOWNLOAD_CHECKS 0)"
-    month_start_epoch="$(state_get MONTH_START_EPOCH 0)"
-    month_start_time="$(format_full_time "$month_start_epoch")"
-    if [ "$rate" = "none" ]; then
+
+    month_start_time="$(format_full_time "$ST_MONTH_START_EPOCH")"
+    if [ "$ST_CURRENT_RATE" = "none" ]; then
         if [ "$service_state" = activating ]; then rate_label="启动中"; else rate_label="未运行"; fi
     else
-        rate_label="${rate} Mbps"
+        rate_label="${ST_CURRENT_RATE} Mbps"
     fi
+    case "$ST_ACTIVE_QDISC" in
+        cake) qdisc_label="CAKE" ;;
+        tbf+fq) qdisc_label="TBF+FQ" ;;
+        tbf+fq_codel) qdisc_label="TBF+FQ-CoDel" ;;
+        tbf) qdisc_label="TBF" ;;
+        *) qdisc_label="$QDISC_TYPE" ;;
+    esac
     [ "$DIRECTION" = both ] && direction_text="双向" || direction_text="出站"
     if [ "$service_state" = active ]; then service_color="$green"; else service_color="$yellow"; fi
     if [ "$DOWNLOAD_ENABLED" = true ]; then download_state="已开启"; download_color="$green"; else download_state="已关闭"; download_color="$dim"; fi
     if [ "$gap" -eq 0 ]; then gap_color="$green"; else gap_color="$yellow"; fi
 
     printf '%s=== 自适应限速与流量管理 v%s ===%s\n' "$blue" "$SCRIPT_VERSION" "$reset"
-    printf '%s服务：%s%-10s%s | 网卡：%s%-12s%s | 限速方向：%s%s%s\n' \
-        "$dim" "$service_color" "$service_state" "$reset" "$cyan" "$iface" "$reset" "$yellow" "$direction_text" "$reset"
+    printf '%s服务：%s%-10s%s | 网卡：%s%-12s%s | 限速方向：%s%s%s | 队列：%s%s%s\n' \
+        "$dim" "$service_color" "$service_state" "$reset" "$cyan" "$iface" "$reset" "$yellow" "$direction_text" "$reset" "$cyan" "$qdisc_label" "$reset"
     if [ "$TRAFFIC_STATS_MODE" = port ]; then
-        printf '流量统计模式：%s代理端口统计（估算）%s\n' "$cyan" "$reset"
-        printf '统计端口（TCP/UDP）：%s%s%s\n' "$blue" "$(port_list_label)" "$reset"
+        printf '流量统计模式：%s代理端口统计（估算）%s | 端口（TCP/UDP）：%s%s%s\n' "$cyan" "$reset" "$blue" "$(port_list_label)" "$reset"
     else
         printf '流量统计模式：%s整卡统计%s\n' "$cyan" "$reset"
     fi
     printf '当前限速：%s%s%s | 活跃计时：%s%ss%s\n' \
-        "$yellow" "$rate_label" "$reset" "$yellow" "$active_seconds" "$reset"
+        "$yellow" "$rate_label" "$reset" "$yellow" "$ST_ACTIVE_SECONDS" "$reset"
     printf '限速阶段：%s%s%s\n' "$cyan" "$(format_rate_stages)" "$reset"
     printf '恢复条件：低于 %s%s Mbps%s 持续 %s%s 秒%s | 当前时间 (北京时间)：%s%s%s\n' \
         "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
     printf '%s本小时累计（北京时间）%s | 入站(RX)：%s%s%s | 出站(TX)：%s%s%s | 入/出：%s%s%s\n' \
         "$dim" "$reset" "$cyan" "$(format_bytes "$hour_rx")" "$reset" "$yellow" "$(format_bytes "$hour_tx")" "$reset" "$green" "$ratio" "$reset"
     printf '入站拆分：%s %s | 补充下载 %s | 合计用于目标 %s\n' \
-        "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '其他入站约'; fi)" "$(format_bytes "$business_hour_rx")" "$(format_bytes "$hour_download_bytes")" "$(format_bytes "$effective_hour_rx")"
+        "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '其他入站约'; fi)" "$(format_bytes "$business_hour_rx")" "$(format_bytes "$ST_HOUR_DOWNLOAD_BYTES")" "$(format_bytes "$effective_hour_rx")"
     printf '当前小时目标：出站 × %s%s%s = %s%s%s | 当前小时缺口：%s%s%s\n' \
         "$yellow" "$DOWNLOAD_RX_FRACTION" "$reset" "$green" "$(format_bytes "$target")" "$reset" "$gap_color" "$(format_bytes "$gap")" "$reset"
-    printf '补充下载：%s%s%s | 速率上限：%s%s Mbps%s | 来源：%s腾讯镜像%s\n' \
-        "$download_color" "$download_state" "$reset" "$yellow" "$(awk -v bytes="${DOWNLOAD_RATE_LIMIT:-0}" 'BEGIN {if (bytes > 0) printf "%.1f", bytes*8/1000000; else printf "不限速"}')" "$reset" "$blue" "$reset"
+    printf '补充下载：%s%s%s | 速率上限：%s%s Mbps%s | 单轮超时：%s%ss%s | 来源：%s腾讯镜像%s\n' \
+        "$download_color" "$download_state" "$reset" "$yellow" "$(awk -v bytes="${DOWNLOAD_RATE_LIMIT:-0}" 'BEGIN {if (bytes > 0) printf "%.1f", bytes*8/1000000; else printf "不限速"}')" "$reset" "$yellow" "$DOWNLOAD_TIMEOUT_SECONDS" "$reset" "$blue" "$reset"
     printf '补充记录：%s%s%s | 检查缺口：%s | 本次：%s%s%s | 上次：%s | 下次：%s | 累计：%s\n' \
-        "$download_color" "$download_status" "$reset" "$(format_bytes "$download_last_deficit")" "$cyan" "$(format_bytes "$download_last_bytes")" "$reset" "$(format_time "$download_last_check")" "$(format_time "$download_next_check")" "$(format_bytes "$download_total_bytes")"
+        "$download_color" "$ST_DOWNLOAD_LAST_STATUS" "$reset" "$(format_bytes "$ST_DOWNLOAD_LAST_DEFICIT_BYTES")" "$cyan" "$(format_bytes "$ST_DOWNLOAD_LAST_BYTES")" "$reset" "$(format_time "$ST_DOWNLOAD_LAST_CHECK_EPOCH")" "$(format_time "$ST_DOWNLOAD_NEXT_CHECK_EPOCH")" "$(format_bytes "$ST_DOWNLOAD_TOTAL_BYTES")"
     printf '本月累计（北京时间）：统计入站 %s | 出站 %s | 目标入站 %s\n' \
         "$(format_bytes "$month_rx")" "$(format_bytes "$month_tx")" "$(format_bytes "$month_target")"
     printf '本月入站拆分：%s %s | 补充下载 %s | 合计用于目标 %s\n' \
-        "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '其他入站约'; fi)" "$(format_bytes "$business_month_rx")" "$(format_bytes "$month_download_bytes")" "$(format_bytes "$effective_month_rx")"
+        "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '其他入站约'; fi)" "$(format_bytes "$business_month_rx")" "$(format_bytes "$ST_MONTH_DOWNLOAD_BYTES")" "$(format_bytes "$effective_month_rx")"
     printf '统计起始时间：%s | 本月累计缺口：%s | 已补充：%s | 检查 %s 次\n' \
-        "$month_start_time" "$(format_bytes "$month_gap")" "$(format_bytes "$month_download_bytes")" "$month_checks"
+        "$month_start_time" "$(format_bytes "$month_gap")" "$(format_bytes "$ST_MONTH_DOWNLOAD_BYTES")" "$ST_MONTH_DOWNLOAD_CHECKS"
     printf '%s------------------------------------------------------------%s\n' "$dim" "$reset"
-}
-
-download_deficit() {
-    local rx="$2" tx="$3" baseline_rx baseline_tx hour_rx hour_tx target deficit hour_download_bytes remaining_cap
-    baseline_rx="$(state_get HOUR_START_RX 0)"; baseline_tx="$(state_get HOUR_START_TX 0)"
-    hour_rx=$((rx - baseline_rx)); hour_tx=$((tx - baseline_tx))
-    [ "$hour_rx" -ge 0 ] || hour_rx=0; [ "$hour_tx" -ge 0 ] || hour_tx=0
-    hour_download_bytes="$(state_get HOUR_DOWNLOAD_BYTES 0)"
-    [[ "$hour_download_bytes" =~ ^[0-9]+$ ]] || hour_download_bytes=0
-    if [ "$TRAFFIC_STATS_MODE" = port ]; then
-        hour_rx=$((hour_rx + hour_download_bytes))
-    fi
-    target="$(awk -v tx="$hour_tx" -v fraction="$DOWNLOAD_RX_FRACTION" 'BEGIN {printf "%.0f", tx*fraction}')"
-    deficit=$((target - hour_rx)); [ "$deficit" -gt 0 ] || deficit=0
-    if [ "$MAX_DOWNLOAD_BYTES_PER_HOUR" -gt 0 ]; then
-        remaining_cap=$((MAX_DOWNLOAD_BYTES_PER_HOUR - hour_download_bytes))
-        [ "$remaining_cap" -ge 0 ] || remaining_cap=0
-        [ "$deficit" -le "$remaining_cap" ] || deficit="$remaining_cap"
-    fi
-    printf '%s' "$deficit"
-}
-
-download_until_target() {
-    local iface="$1" hour="$2" rx="$3" tx="$4" deficit initial_deficit got remaining curl_args received curl_ok downloaded=0 status now total_downloaded month_downloaded hour_downloaded month_check_count
-    now="$(date +%s)"
-    state_set DOWNLOAD_LAST_CHECK_EPOCH "$now"
-    state_set DOWNLOAD_LAST_CHECK_HOUR "$hour"
-    month_check_count="$(state_get MONTH_DOWNLOAD_CHECKS 0)"
-    [[ "$month_check_count" =~ ^[0-9]+$ ]] || month_check_count=0
-    state_set MONTH_DOWNLOAD_CHECKS "$((month_check_count + 1))"
-    state_set DOWNLOAD_LAST_BYTES 0
-    state_set DOWNLOAD_LAST_STATUS 检查中
-    [ "$DOWNLOAD_ENABLED" = true ] || { state_set DOWNLOAD_LAST_STATUS 已关闭; return 0; }
-    deficit="$(download_deficit "$iface" "$rx" "$tx")"
-    initial_deficit="$deficit"
-    state_set DOWNLOAD_LAST_DEFICIT_BYTES "$initial_deficit"
-    if [ "$deficit" -le 0 ]; then
-        state_set DOWNLOAD_LAST_STATUS 无缺口
-        state_set DOWNLOAD_LAST_FINISHED_EPOCH "$(date +%s)"
-        return 0
-    fi
-    log "小时目标缺口：${deficit} bytes，开始下载：$DOWNLOAD_URL"
-    state_set DOWNLOAD_LAST_STATUS 下载中
-    curl_args=(-fL --retry 2 --connect-timeout 15 --max-time "$DOWNLOAD_TIMEOUT_SECONDS" -sS -w '%{size_download}')
-    [ -n "$DOWNLOAD_RATE_LIMIT" ] && curl_args+=(--limit-rate "$DOWNLOAD_RATE_LIMIT")
-    # 用 curl 实际收到的文件字节数记录补充下载，避免把并发业务 RX 算作补充。
-    while [ "$deficit" -gt 0 ]; do
-        if received="$(curl "${curl_args[@]}" "$DOWNLOAD_URL" -o /dev/null)"; then curl_ok=1; else curl_ok=0; fi
-        got="$(awk -v bytes="${received:-0}" 'BEGIN {printf "%.0f", bytes}')"
-        if [ "$got" -gt 0 ]; then
-            downloaded=$((downloaded + got))
-            remaining=$((deficit - got)); deficit="$remaining"
-        fi
-        if [ "$curl_ok" -eq 0 ]; then
-            log "下载失败，下一小时重试"
-            state_set DOWNLOAD_LAST_STATUS 失败
-            break
-        fi
-        [ "$got" -gt 0 ] || break
-        [ "$deficit" -gt 0 ] || break
-    done
-    total_downloaded="$(state_get DOWNLOAD_TOTAL_BYTES 0)"
-    [[ "$total_downloaded" =~ ^[0-9]+$ ]] || total_downloaded=0
-    month_downloaded="$(state_get MONTH_DOWNLOAD_BYTES 0)"
-    [[ "$month_downloaded" =~ ^[0-9]+$ ]] || month_downloaded=0
-    hour_downloaded="$(state_get HOUR_DOWNLOAD_BYTES 0)"
-    [[ "$hour_downloaded" =~ ^[0-9]+$ ]] || hour_downloaded=0
-    state_set DOWNLOAD_LAST_BYTES "$downloaded"
-    state_set DOWNLOAD_TOTAL_BYTES "$((total_downloaded + downloaded))"
-    state_set MONTH_DOWNLOAD_BYTES "$((month_downloaded + downloaded))"
-    state_set HOUR_DOWNLOAD_BYTES "$((hour_downloaded + downloaded))"
-    state_set DOWNLOAD_LAST_FINISHED_EPOCH "$(date +%s)"
-    if [ "$deficit" -le 0 ]; then
-        status=已完成
-    elif [ "$(state_get DOWNLOAD_LAST_STATUS 未检查)" = 失败 ]; then
-        status=失败
-    else
-        status=部分完成
-    fi
-    state_set DOWNLOAD_LAST_STATUS "$status"
-    log "本轮下载结束，剩余缺口：$((deficit > 0 ? deficit : 0)) bytes"
 }
 
 run() {
@@ -504,128 +1064,283 @@ run() {
     have tc || die "缺少 iproute2（tc 命令）"
     have awk || die "缺少 awk"
     have curl || die "缺少 curl"
-    load_config; validate_config
-    local iface elapsed=0 low_rate_seconds=0 current_rate="" prev_rx prev_tx raw_rx raw_tx rx tx delta sample_mbps hour month state_hour state_month now hour_start_epoch last_download_check last_state_seconds=-1 process_initialized=0 identity saved_identity
-    last_download_check="$(date +%s)"
-    iface="$(detect_iface)"; [ -n "$iface" ] || die "无法检测默认路由网卡"
-    if [ "$TRAFFIC_STATS_MODE" = port ]; then setup_port_counters "$iface"; fi
+    load_config
+    validate_config || die "配置校验失败，请检查 $CONFIG_FILE"
+
+    local iface identity now hour month
+    local prev_raw_rx=0 prev_raw_tx=0 raw_rx=0 raw_tx=0 rx=0 tx=0
+    local prev_cs=0 now_cs=0 dt_cs=100 d_rx=0 d_tx=0 sample_bytes=0 sample_bps=0
+    local recovery_threshold_bps=0 recovery_cs=0 elapsed_cs=0 low_rate_cs=0 elapsed=0
+    local current_rate='' applied_rate='' last_state_flush=0 last_port_poll=0 state_dirty=0
+
+    iface="$(detect_iface)" || die "无法检测默认路由网卡"
+    [ -n "$iface" ] || die "无法检测默认路由网卡"
+
+    if [ "$TRAFFIC_STATS_MODE" = port ]; then
+        setup_port_counters "$iface"
+    else
+        cleanup_port_counters
+    fi
+
+    # 清理上次可能残留的 IFB/ingress 规则
+    if [ "$DIRECTION" != both ]; then
+        tc filter del dev "$iface" parent ffff: 2>/dev/null || true
+        tc qdisc del dev "$iface" ingress 2>/dev/null || true
+        tc qdisc del dev ifb-at root 2>/dev/null || true
+        ip link del ifb-at 2>/dev/null || true
+    fi
+
     RUN_IFACE="$iface"
-    echo "$$" > "$PID_FILE"
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$$" > "$PID_FILE"
     trap cleanup_run EXIT
     trap 'exit 0' INT TERM
-    IFS=' ' read -r prev_rx prev_tx <<< "$(read_counters "$iface")"
-    prev_rx="${prev_rx:-0}"; prev_tx="${prev_tx:-0}"
+
+    recovery_threshold_bps="$(awk -v m="$RECOVERY_RATE_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
+    recovery_cs=$((RECOVERY_SECONDS * 100))
+
+    read_counters_vars "$iface" prev_raw_rx prev_raw_tx
+    read_uptime_cs_var prev_cs
+    now_epoch_var now
+    beijing_hour_month_vars "$now" hour month
     identity="$(stats_identity "$iface")"
-    log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，阶段=$RATE_STAGES"
-    while :; do
-        IFS=' ' read -r raw_rx raw_tx <<< "$(read_counters "$iface")"
-        raw_rx="${raw_rx:-0}"; raw_tx="${raw_tx:-0}"
-        delta=$(( (raw_rx - prev_rx) + (raw_tx - prev_tx) )); [ "$delta" -ge 0 ] || delta=0
-        sample_mbps="$(awk -v bytes="$delta" 'BEGIN {printf "%.6f", bytes*8/1000000}')"
-        if awk -v sample="$sample_mbps" -v threshold="$RECOVERY_RATE_MBPS" 'BEGIN {exit !(sample < threshold)}'; then
-            low_rate_seconds=$((low_rate_seconds + 1))
+
+    if ! read_stats_counters_vars "$iface" rx tx; then
+        rx=0; tx=0
+    fi
+
+    state_load_all
+
+    # 清理异常退出遗留的“下载中”状态
+    if [ "$ST_DOWNLOAD_LAST_STATUS" = "下载中" ]; then
+        ST_DOWNLOAD_LAST_STATUS="已中断"
+    fi
+
+    # 从旧版本（v1.x）首次升级到 v2.0 时，将历史默认比例 1.333333 / 1.4 一次性迁移为 2
+    if [ -f "$STATE_FILE" ] && [ "$ST_STATS_SCHEMA" -lt 2 ]; then
+        migrate_legacy_fraction || true
+    fi
+
+    # 统计来源变更（网卡/模式/端口变化）时重建基线；若为 v1.6.x 升级则无缝迁移历史累计值
+    if [ "$ST_STATS_IDENTITY" != "$identity" ]; then
+        ST_STATS_IDENTITY="$identity"
+        ST_LAST_STATS_RX="$rx"
+        ST_LAST_STATS_TX="$tx"
+        ST_MONTH="$month"
+        ST_MONTH_START_EPOCH="$now"
+        ST_MONTH_ACCUM_RX=0
+        ST_MONTH_ACCUM_TX=0
+        ST_MONTH_DOWNLOAD_BYTES=0
+        ST_MONTH_DOWNLOAD_CHECKS=0
+        ST_HOUR="$hour"
+        ST_HOUR_START_EPOCH="$now"
+        ST_HOUR_ACCUM_RX=0
+        ST_HOUR_ACCUM_TX=0
+        ST_HOUR_DOWNLOAD_BYTES=0
+        ST_DOWNLOAD_LAST_CHECK_HOUR=''
+        ST_DOWNLOAD_NEXT_CHECK_EPOCH="$(next_hour_epoch "$now")"
+        log "统计来源初始化或变更，建立基线：$identity"
+    else
+        if [ "$ST_STATS_SCHEMA" -lt 2 ]; then
+            # 从 v1.6.x 基线偏移模型平滑迁移至 v2.0 增量累计模型
+            if [ "$ST_MONTH" = "$month" ] && [ "$rx" -ge "$ST_LEGACY_MONTH_START_RX" ] && [ "$tx" -ge "$ST_LEGACY_MONTH_START_TX" ]; then
+                ST_MONTH_ACCUM_RX=$((rx - ST_LEGACY_MONTH_START_RX))
+                ST_MONTH_ACCUM_TX=$((tx - ST_LEGACY_MONTH_START_TX))
+            else
+                ST_MONTH="$month"
+                ST_MONTH_START_EPOCH="$now"
+                ST_MONTH_ACCUM_RX=0
+                ST_MONTH_ACCUM_TX=0
+                ST_MONTH_DOWNLOAD_BYTES=0
+                ST_MONTH_DOWNLOAD_CHECKS=0
+            fi
+            if [ "$ST_HOUR" = "$hour" ] && [ "$rx" -ge "$ST_LEGACY_HOUR_START_RX" ] && [ "$tx" -ge "$ST_LEGACY_HOUR_START_TX" ]; then
+                ST_HOUR_ACCUM_RX=$((rx - ST_LEGACY_HOUR_START_RX))
+                ST_HOUR_ACCUM_TX=$((tx - ST_LEGACY_HOUR_START_TX))
+            else
+                ST_HOUR="$hour"
+                ST_HOUR_START_EPOCH="$now"
+                ST_HOUR_ACCUM_RX=0
+                ST_HOUR_ACCUM_TX=0
+                ST_HOUR_DOWNLOAD_BYTES=0
+            fi
+            ST_LAST_STATS_RX="$rx"
+            ST_LAST_STATS_TX="$tx"
+            log "已从旧版本统计基线无缝迁移至增量累计模型：$identity"
         else
-            low_rate_seconds=0
-            elapsed=$((elapsed + 1))
+            # 同一统计来源重启或机器重启：保留本月/本小时历史累计，仅累加重启后的增量
+            local boot_drx=0 boot_dtx=0
+            if [ "$rx" -ge "$ST_LAST_STATS_RX" ]; then boot_drx=$((rx - ST_LAST_STATS_RX)); else boot_drx="$rx"; log "检测到统计计数器归零（如系统重启），保留历史累计继续统计"; fi
+            if [ "$tx" -ge "$ST_LAST_STATS_TX" ]; then boot_dtx=$((tx - ST_LAST_STATS_TX)); else boot_dtx="$tx"; fi
+            ST_LAST_STATS_RX="$rx"
+            ST_LAST_STATS_TX="$tx"
+
+            if [ "$ST_MONTH" = "$month" ]; then
+                ST_MONTH_ACCUM_RX=$((ST_MONTH_ACCUM_RX + boot_drx))
+                ST_MONTH_ACCUM_TX=$((ST_MONTH_ACCUM_TX + boot_dtx))
+            else
+                ST_MONTH="$month"
+                ST_MONTH_START_EPOCH="$now"
+                ST_MONTH_ACCUM_RX=0
+                ST_MONTH_ACCUM_TX=0
+                ST_MONTH_DOWNLOAD_BYTES=0
+                ST_MONTH_DOWNLOAD_CHECKS=0
+                log "开始统计北京时间月份 $month"
+            fi
+
+            if [ "$ST_HOUR" = "$hour" ]; then
+                ST_HOUR_ACCUM_RX=$((ST_HOUR_ACCUM_RX + boot_drx))
+                ST_HOUR_ACCUM_TX=$((ST_HOUR_ACCUM_TX + boot_dtx))
+                log "继续统计北京时间小时 $hour，沿用已有累计"
+            else
+                ST_HOUR="$hour"
+                ST_HOUR_START_EPOCH="$now"
+                ST_HOUR_ACCUM_RX=0
+                ST_HOUR_ACCUM_TX=0
+                ST_HOUR_DOWNLOAD_BYTES=0
+                log "开始统计北京时间小时 $hour"
+            fi
         fi
-        if [ "$low_rate_seconds" -ge "$RECOVERY_SECONDS" ] && [ "$elapsed" -gt 0 ]; then
-            elapsed=0
-            low_rate_seconds=0
+        ST_DOWNLOAD_NEXT_CHECK_EPOCH="$(next_hour_epoch "$now")"
+    fi
+
+    ST_STATS_SCHEMA=2
+    applied_rate="$(stage_rate 0)"
+    apply_rate "$iface" "$applied_rate"
+    ST_CURRENT_RATE="$applied_rate"
+    ST_ACTIVE_QDISC="$ACTIVE_QDISC_LABEL"
+    ST_ACTIVE_SECONDS=0
+    last_state_flush="$now"
+    last_port_poll="$now"
+    state_save_all
+
+    log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，队列=${ACTIVE_QDISC_LABEL}（配置=$QDISC_TYPE），阶段=$RATE_STAGES，初始限速=${applied_rate} Mbps，目标倍率=$DOWNLOAD_RX_FRACTION"
+
+    while :; do
+        sleep 1 &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID" 2>/dev/null || true
+        SLEEP_PID=''
+
+        read_counters_vars "$iface" raw_rx raw_tx
+        read_uptime_cs_var now_cs
+        dt_cs=$((now_cs - prev_cs))
+        [ "$dt_cs" -gt 0 ] || dt_cs=100
+        prev_cs="$now_cs"
+
+        if [ "$raw_rx" -ge "$prev_raw_rx" ]; then d_rx=$((raw_rx - prev_raw_rx)); else d_rx="$raw_rx"; fi
+        if [ "$raw_tx" -ge "$prev_raw_tx" ]; then d_tx=$((raw_tx - prev_raw_tx)); else d_tx="$raw_tx"; fi
+        prev_raw_rx="$raw_rx"
+        prev_raw_tx="$raw_tx"
+
+        # egress 模式仅按出站采样，避免入站/补充下载干扰出站限速；both 模式按单向峰值采样。
+        if [ "$DIRECTION" = both ]; then
+            if [ "$d_rx" -gt "$d_tx" ]; then sample_bytes="$d_rx"; else sample_bytes="$d_tx"; fi
+        else
+            sample_bytes="$d_tx"
+        fi
+        sample_bps=$((sample_bytes * 800 / dt_cs))
+
+        if [ "$sample_bps" -lt "$recovery_threshold_bps" ]; then
+            low_rate_cs=$((low_rate_cs + dt_cs))
+        else
+            low_rate_cs=0
+            elapsed_cs=$((elapsed_cs + dt_cs))
+        fi
+
+        if [ "$low_rate_cs" -ge "$recovery_cs" ] && [ "$elapsed_cs" -gt 0 ]; then
+            elapsed_cs=0
+            low_rate_cs=0
             log "流量恢复：连续 ${RECOVERY_SECONDS}s 低于 ${RECOVERY_RATE_MBPS} Mbps，重新应用第一阶段"
         fi
+
+        elapsed=$((elapsed_cs / 100))
         current_rate="$(stage_rate "$elapsed")"
-        if [ "$current_rate" != "${APPLIED_RATE:-}" ]; then
+        if [ "$current_rate" != "$applied_rate" ]; then
             apply_rate "$iface" "$current_rate"
-            APPLIED_RATE="$current_rate"
-            state_set CURRENT_RATE "$current_rate"
-            log "应用限速：${current_rate} Mbps（活跃 ${elapsed}s）"
+            applied_rate="$current_rate"
+            ST_CURRENT_RATE="$current_rate"
+            ST_ACTIVE_QDISC="$ACTIVE_QDISC_LABEL"
+            ST_ACTIVE_SECONDS="$elapsed"
+            state_dirty=1
+            log "应用限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，活跃 ${elapsed}s）"
         fi
-        if [ "$elapsed" -ne "$last_state_seconds" ] && { [ $((elapsed % 5)) -eq 0 ] || [ "$current_rate" != "${APPLIED_RATE_BEFORE:-}" ]; }; then
-            state_set CURRENT_RATE "$current_rate"
-            state_set ACTIVE_SECONDS "$elapsed"
-            last_state_seconds="$elapsed"
-        fi
-        APPLIED_RATE_BEFORE="$current_rate"
-        now="$(date +%s)"
-        hour="$(beijing_date +%Y%m%d%H)"
-        month="$(beijing_date +%Y%m)"
-        IFS=' ' read -r rx tx <<< "$(read_stats_counters "$iface")"
-        rx="${rx:-0}"; tx="${tx:-0}"
-        state_hour="$(state_get HOUR 0)"
-        state_month="$(state_get MONTH 0)"
-        saved_identity="$(state_get STATS_IDENTITY '')"
-        if [ "$saved_identity" != "$identity" ] || { [ "$state_month" = "$month" ] && { [ "$rx" -lt "$(state_get MONTH_START_RX 0)" ] || [ "$tx" -lt "$(state_get MONTH_START_TX 0)" ]; }; }; then
-            state_set STATS_IDENTITY "$identity"
-            state_set MONTH "$month"; state_set MONTH_START_RX "$rx"; state_set MONTH_START_TX "$tx"; state_set MONTH_START_EPOCH "$now"; state_set MONTH_DOWNLOAD_BYTES 0; state_set MONTH_DOWNLOAD_CHECKS 0
-            state_set HOUR "$hour"; state_set HOUR_START_RX "$rx"; state_set HOUR_START_TX "$tx"; state_set HOUR_START_EPOCH "$now"; state_set HOUR_DOWNLOAD_BYTES 0
-            state_set DOWNLOAD_NEXT_CHECK_EPOCH "$((now + DOWNLOAD_CHECK_INTERVAL_SECONDS))"
-            state_set DOWNLOAD_LAST_CHECK_HOUR ''
-            last_download_check="$now"
-            state_month="$month"; state_hour="$hour"
-            log "统计来源变更或计数器重置，重新建立基线：$identity"
-        fi
-        if [ "$process_initialized" -eq 0 ]; then
-            if [ "$state_month" != "$month" ]; then
-                state_set MONTH "$month"; state_set MONTH_START_RX "$rx"; state_set MONTH_START_TX "$tx"; state_set MONTH_START_EPOCH "$now"; state_set MONTH_DOWNLOAD_BYTES 0; state_set MONTH_DOWNLOAD_CHECKS 0
-                log "开始统计北京时间月份 $month，月度基线 rx=$rx tx=$tx"
-            fi
-            if [ "$state_hour" != "$hour" ]; then
-                state_set HOUR "$hour"; state_set HOUR_START_RX "$rx"; state_set HOUR_START_TX "$tx"; state_set HOUR_START_EPOCH "$now"
-                state_set HOUR_DOWNLOAD_BYTES 0
-                state_set DOWNLOAD_NEXT_CHECK_EPOCH "$((now + DOWNLOAD_CHECK_INTERVAL_SECONDS))"
-                last_download_check="$now"
-                log "开始统计北京时间小时 $hour，基线 rx=$rx tx=$tx"
-            else
-                local saved_next_check
-                if [ -z "$(state_get HOUR_DOWNLOAD_BYTES '')" ]; then
-                    if [ "$(state_get DOWNLOAD_LAST_CHECK_HOUR '')" = "$hour" ]; then
-                        state_set HOUR_DOWNLOAD_BYTES "$(state_get DOWNLOAD_LAST_BYTES 0)"
-                    else
-                        state_set HOUR_DOWNLOAD_BYTES 0
-                    fi
-                fi
-                saved_next_check="$(state_get DOWNLOAD_NEXT_CHECK_EPOCH 0)"
-                if [[ "$saved_next_check" =~ ^[0-9]+$ ]] && [ "$saved_next_check" -gt 0 ]; then
-                    last_download_check="$((saved_next_check - DOWNLOAD_CHECK_INTERVAL_SECONDS))"
-                else
-                    last_download_check="$now"
-                    state_set DOWNLOAD_NEXT_CHECK_EPOCH "$((now + DOWNLOAD_CHECK_INTERVAL_SECONDS))"
-                fi
-                log "继续统计北京时间小时 $hour，沿用已有小时基线"
-            fi
-            process_initialized=1
-        else
-            if [ "$state_month" != "$month" ]; then
-                state_set MONTH "$month"; state_set MONTH_START_RX "$rx"; state_set MONTH_START_TX "$tx"; state_set MONTH_START_EPOCH "$now"; state_set MONTH_DOWNLOAD_BYTES 0; state_set MONTH_DOWNLOAD_CHECKS 0
-                log "开始统计北京时间月份 $month，月度基线 rx=$rx tx=$tx"
-            fi
-            if [ "$state_hour" != "$hour" ]; then
-                hour_start_epoch="$(state_get HOUR_START_EPOCH 0)"
-                if [ "$DOWNLOAD_ENABLED" = true ] && [ "$state_hour" != 0 ] && [ "$state_hour" != "$(state_get DOWNLOAD_LAST_CHECK_HOUR '')" ] && [[ "$hour_start_epoch" =~ ^[0-9]+$ ]] && [ $((now - hour_start_epoch)) -ge "$DOWNLOAD_CHECK_INTERVAL_SECONDS" ]; then
-                    download_until_target "$iface" "$state_hour" "$rx" "$tx"
-                    IFS=' ' read -r rx tx <<< "$(read_stats_counters "$iface")"
-                    rx="${rx:-0}"; tx="${tx:-0}"
-                    IFS=' ' read -r prev_rx prev_tx <<< "$(read_counters "$iface")"
-                    raw_rx="$prev_rx"; raw_tx="$prev_tx"
-                    now="$(date +%s)"
-                fi
-                state_set HOUR "$hour"; state_set HOUR_START_RX "$rx"; state_set HOUR_START_TX "$tx"; state_set HOUR_START_EPOCH "$now"
-                state_set HOUR_DOWNLOAD_BYTES 0
-                state_set DOWNLOAD_NEXT_CHECK_EPOCH "$((now + DOWNLOAD_CHECK_INTERVAL_SECONDS))"
-                last_download_check="$now"
-                log "开始统计北京时间小时 $hour，基线 rx=$rx tx=$tx"
-            elif [ "$DOWNLOAD_ENABLED" = true ] && [ $((now - last_download_check)) -ge "$DOWNLOAD_CHECK_INTERVAL_SECONDS" ]; then
-                download_until_target "$iface" "$hour" "$rx" "$tx"
-                IFS=' ' read -r rx tx <<< "$(read_stats_counters "$iface")"
-                rx="${rx:-0}"; tx="${tx:-0}"
-                IFS=' ' read -r prev_rx prev_tx <<< "$(read_counters "$iface")"
-                raw_rx="$prev_rx"; raw_tx="$prev_tx"
-                last_download_check="$(date +%s)"
-                state_set DOWNLOAD_NEXT_CHECK_EPOCH "$((last_download_check + DOWNLOAD_CHECK_INTERVAL_SECONDS))"
+
+        now_epoch_var now
+        beijing_hour_month_vars "$now" hour month
+
+        # 更新流量统计（interface 模式零 fork 直接复用 raw_rx/raw_tx；port 模式每 5s 或跨小时采样 nft）
+        local stats_updated=0
+        if [ "$TRAFFIC_STATS_MODE" = interface ]; then
+            rx="$raw_rx"; tx="$raw_tx"
+            stats_updated=1
+        elif [ "$ST_HOUR" != "$hour" ] || [ $((now - last_port_poll)) -ge 5 ]; then
+            if read_stats_counters_vars "$iface" rx tx; then
+                stats_updated=1
+                last_port_poll="$now"
             fi
         fi
-        if [ "$TRAFFIC_STATS_MODE" = interface ]; then prev_rx="$rx"; prev_tx="$tx"; else prev_rx="$raw_rx"; prev_tx="$raw_tx"; fi
-        sleep 1
+
+        if [ "$stats_updated" -eq 1 ]; then
+            local inc_rx=0 inc_tx=0
+            if [ "$rx" -ge "$ST_LAST_STATS_RX" ]; then inc_rx=$((rx - ST_LAST_STATS_RX)); else inc_rx="$rx"; fi
+            if [ "$tx" -ge "$ST_LAST_STATS_TX" ]; then inc_tx=$((tx - ST_LAST_STATS_TX)); else inc_tx="$tx"; fi
+            ST_LAST_STATS_RX="$rx"
+            ST_LAST_STATS_TX="$tx"
+            ST_HOUR_ACCUM_RX=$((ST_HOUR_ACCUM_RX + inc_rx))
+            ST_HOUR_ACCUM_TX=$((ST_HOUR_ACCUM_TX + inc_tx))
+            ST_MONTH_ACCUM_RX=$((ST_MONTH_ACCUM_RX + inc_rx))
+            ST_MONTH_ACCUM_TX=$((ST_MONTH_ACCUM_TX + inc_tx))
+        fi
+
+        # 同步后台下载进度与结束状态
+        if poll_download_worker; then
+            state_dirty=1
+        fi
+
+        # 整点跨小时结算：先结算上一小时缺口，再切换小时/月份基线，然后异步拉起下载
+        if [ "$ST_HOUR" != "$hour" ]; then
+            local closing_hour="$ST_HOUR"
+            local closing_rx="$ST_HOUR_ACCUM_RX"
+            local closing_tx="$ST_HOUR_ACCUM_TX"
+            local closing_dl="$ST_HOUR_DOWNLOAD_BYTES"
+            local should_check=0
+
+            if [ "$closing_hour" != 0 ] && [ "$closing_hour" != "$ST_DOWNLOAD_LAST_CHECK_HOUR" ]; then
+                should_check=1
+            fi
+
+            # 跨月时先切换新月统计基线；随后在 00:00 触发的补量下载实际落入新月网卡流量，其计数与补充量一致归属新月
+            if [ "$ST_MONTH" != "$month" ]; then
+                ST_MONTH="$month"
+                ST_MONTH_START_EPOCH="$now"
+                ST_MONTH_ACCUM_RX=0
+                ST_MONTH_ACCUM_TX=0
+                ST_MONTH_DOWNLOAD_BYTES=0
+                ST_MONTH_DOWNLOAD_CHECKS=0
+                log "开始统计北京时间月份 $month"
+            fi
+
+            ST_HOUR="$hour"
+            ST_HOUR_START_EPOCH="$now"
+            ST_HOUR_ACCUM_RX=0
+            ST_HOUR_ACCUM_TX=0
+            ST_HOUR_DOWNLOAD_BYTES=0
+            ST_DOWNLOAD_NEXT_CHECK_EPOCH="$(next_hour_epoch "$now")"
+            log "开始统计北京时间小时 $hour（上一小时 ${closing_hour} 统计 RX=${closing_rx} TX=${closing_tx} 补充=${closing_dl}）"
+
+            if [ "$should_check" -eq 1 ]; then
+                trigger_hourly_check "$closing_hour" "$closing_rx" "$closing_tx" "$closing_dl" "$now"
+            fi
+            state_dirty=1
+        fi
+
+        if [ "$state_dirty" -eq 1 ] || [ $((now - last_state_flush)) -ge 5 ]; then
+            ST_ACTIVE_SECONDS="$elapsed"
+            state_save_all
+            last_state_flush="$now"
+            state_dirty=0
+        fi
     done
 }
 
@@ -669,6 +1384,8 @@ Type=simple
 ExecStart=$INSTALL_PATH run
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
 NoNewPrivileges=true
 
 [Install]
@@ -688,6 +1405,23 @@ install_service() {
     systemctl enable --now adaptive-traffic.service
     log "服务已安装并启动：adaptive-traffic.service"
     log "快捷命令：xs；脚本路径：$INSTALL_PATH"
+}
+
+migrate_legacy_fraction() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    local legacy_fraction=''
+    legacy_fraction="$(awk -F= '
+        $1 == "DOWNLOAD_RX_FRACTION" {
+            value=$2
+            gsub(/[[:space:]"\047]/, "", value)
+            if (value == "1.333333" || value == "1.4") { print value; exit }
+        }
+    ' "$CONFIG_FILE")"
+    if [ -n "$legacy_fraction" ]; then
+        if set_config_value_raw DOWNLOAD_RX_FRACTION 2; then
+            log "已将旧默认入站目标比例从 ${legacy_fraction} 迁移为 2（目标入站为出站的 2 倍）"
+        fi
+    fi
 }
 
 update_script() {
@@ -710,20 +1444,15 @@ update_script() {
     install -m 0755 "$temp_file" "$INSTALL_PATH"
     rm -f "$temp_file"
     ln -sfn "$INSTALL_PATH" "$SHORTCUT_PATH"
-    if [ -f "$CONFIG_FILE" ] && awk -F= '
-        $1 == "DOWNLOAD_RX_FRACTION" {
-            value=$2
-            gsub(/[[:space:]\"]/, "", value)
-            if (value == "1.333333") found=1
-        }
-        END { exit !found }
-    ' "$CONFIG_FILE"; then
-        set_config_value DOWNLOAD_RX_FRACTION 1.4
-        log "已将旧默认入站目标比例从 1.333333 迁移为 1.4（多 40%）"
-    fi
-    if systemctl is-enabled adaptive-traffic.service >/dev/null 2>&1; then
+
+    migrate_legacy_fraction || true
+
+    if [ -f "$SERVICE_FILE" ] || systemctl is-enabled adaptive-traffic.service >/dev/null 2>&1; then
+        write_service_file
         systemctl daemon-reload
-        systemctl restart adaptive-traffic.service
+        if systemctl is-active --quiet adaptive-traffic.service 2>/dev/null || systemctl is-enabled adaptive-traffic.service >/dev/null 2>&1; then
+            systemctl restart adaptive-traffic.service
+        fi
     fi
     echo "更新完成：${current_version:-未知} -> ${remote_version:-未知}"
     echo "当前安装路径：$INSTALL_PATH；快捷命令：$SHORTCUT_PATH"
@@ -732,11 +1461,15 @@ update_script() {
 
 uninstall_service() {
     need_root
+    load_config 2>/dev/null || true
+    local iface
+    iface="$(detect_iface 2>/dev/null || true)"
     systemctl disable --now adaptive-traffic.service 2>/dev/null || true
-    rm -f "$SERVICE_FILE"
-    rm -f "$SHORTCUT_PATH" "$INSTALL_PATH"
+    [ -n "$iface" ] && cleanup_tc "$iface"
+    cleanup_port_counters
+    rm -f "$SERVICE_FILE" "$SHORTCUT_PATH" "$INSTALL_PATH" "$PID_FILE" "$DOWNLOAD_PID_FILE"
     systemctl daemon-reload
-    log "服务、快捷命令和安装脚本已移除；配置和日志保留在 $CONFIG_DIR"
+    log "服务、快捷命令、限速队列、端口统计表和安装脚本已移除；配置和日志保留在 $CONFIG_DIR"
 }
 
 status() {
@@ -763,7 +1496,7 @@ show_tc_status() {
     load_config
     local iface
     iface="$(detect_iface)" || return 1
-    [ -n "$iface" ] || die "无法检测默认路由网卡"
+    [ -n "$iface" ] || { echo "无法检测默认路由网卡" >&2; return 1; }
     show_one_tc_stats "$iface" "出站网卡"
     if [ "$DIRECTION" = both ] && ip link show ifb-at >/dev/null 2>&1; then
         echo
@@ -782,9 +1515,11 @@ show_one_tc_stats() {
     while IFS=$'\t' read -r kind handle rate burst latency bytes packets drops overlimits backlog; do
         [ -n "$kind" ] || continue
         case "$kind" in
+            cake) kind="CAKE 智能队列" ;;
             tbf) kind="TBF 令牌桶" ;;
             fq_codel) kind="FQ-CoDel 公平队列" ;;
             fq) kind="FQ 公平队列" ;;
+            ingress) kind="Ingress 入站入口" ;;
             pfifo_fast) kind="PFIFO_FAST 先进先出" ;;
             noqueue) kind="无队列" ;;
             *) kind="$kind 队列" ;;
@@ -797,10 +1532,25 @@ show_one_tc_stats() {
         printf '  丢包：%s | 超限次数：%s | 当前积压：%s\n' "${drops:-0}" "${overlimits:-0}" "${backlog:-0}"
     done < <(printf '%s\n' "$raw" | awk '
         function emit() { if (kind != "") print kind "\t" handle "\t" rate "\t" burst "\t" latency "\t" bytes "\t" packets "\t" drops "\t" overlimits "\t" backlog }
-        /^qdisc / { kind=$2; handle=$3; rate=""; burst=""; latency=""; bytes=0; packets=0; drops=0; overlimits=0; backlog="0b"; for (i=1;i<=NF;i++) {if ($i=="rate") rate=$(i+1); if ($i=="burst") burst=$(i+1); if ($i=="lat") latency=$(i+1)} }
-        /^ Sent / { for (i=1;i<=NF;i++) {if ($i=="Sent") bytes=$(i+1); if ($i=="pkt") packets=$(i-1); if ($i ~ /dropped/) {v=$(i+1); gsub(/[(),]/,"",v); drops=v} if ($i=="overlimits") {v=$(i+1); gsub(/[(),]/,"",v); overlimits=v}} }
-        /^ backlog / {backlog=$2; emit(); kind=""}
-        END {emit()}
+        /^qdisc / {
+            emit()
+            kind=$2; handle=$3; rate=""; burst=""; latency=""; bytes=0; packets=0; drops=0; overlimits=0; backlog="0b"
+            for (i=1;i<=NF;i++) {
+                if ($i=="rate" || $i=="bandwidth") rate=$(i+1)
+                if ($i=="burst") burst=$(i+1)
+                if ($i=="lat") latency=$(i+1)
+            }
+        }
+        /^ Sent / {
+            for (i=1;i<=NF;i++) {
+                if ($i=="Sent") bytes=$(i+1)
+                if ($i=="pkt") packets=$(i-1)
+                if ($i ~ /dropped/) {v=$(i+1); gsub(/[(),]/,"",v); drops=v}
+                if ($i=="overlimits") {v=$(i+1); gsub(/[(),]/,"",v); overlimits=v}
+            }
+        }
+        /^ backlog / { backlog=$2; emit(); kind="" }
+        END { emit() }
     ')
 }
 
@@ -809,21 +1559,26 @@ edit_config() {
     load_config
     local editor="${EDITOR:-}"
     if [ -z "$editor" ]; then
-        if have nano; then editor=nano; elif have vi; then editor=vi; else die "未找到 nano 或 vi"; fi
+        if have nano; then editor=nano; elif have vi; then editor=vi; else echo "未找到 nano 或 vi" >&2; return 1; fi
     fi
     "$editor" "$CONFIG_FILE"
 }
 
-set_config_value() {
+set_config_value_raw() {
     local key="$1" rhs="$2" temp_file
+    mkdir -p "$CONFIG_DIR"
     temp_file="$(mktemp "$CONFIG_DIR/config.XXXXXX")"
-    awk -F= -v key="$key" -v rhs="$rhs" '$1 == key {print key "=" rhs; found=1; next} {print} END {if (!found) print key "=" rhs}' "$CONFIG_FILE" > "$temp_file"
+    awk -F= -v key="$key" -v rhs="$rhs" '
+        $1 == key { print key "=" rhs; found=1; next }
+        { print }
+        END { if (!found) print key "=" rhs }
+    ' "$CONFIG_FILE" > "$temp_file"
     if ! bash -n "$temp_file" 2>/dev/null; then
         rm -f "$temp_file"
         echo "配置文件语法校验失败，未保存。" >&2
         return 1
     fi
-    if ! (set -a; . "$temp_file"; set +a; [[ "${DIRECTION:-egress}" == egress || "${DIRECTION:-egress}" == both ]]; [[ "${TRAFFIC_STATS_MODE:-interface}" == interface || "${TRAFFIC_STATS_MODE:-interface}" == port ]]; valid_port_list "${PROXY_PORTS:-${PROXY_PORT:-49912}}"; [[ "${RECOVERY_SECONDS:-30}" =~ ^[0-9]+$ ]] && [ "${RECOVERY_SECONDS:-30}" -gt 0 ]; [[ "${MAX_DOWNLOAD_BYTES_PER_HOUR:-0}" =~ ^[0-9]+$ ]]; [[ "${DOWNLOAD_ENABLED:-true}" == true || "${DOWNLOAD_ENABLED:-true}" == false ]]; awk -v x="${RECOVERY_RATE_MBPS:-5}" 'BEGIN {exit !(x >= 0)}'; awk -v x="${DOWNLOAD_RX_FRACTION:-1.4}" 'BEGIN {exit !(x >= 0 && x <= 10)}'; [ -n "${DOWNLOAD_URL:-}" ] || [ "${DOWNLOAD_ENABLED:-true}" != true ]); then
+    if ! (load_config_from_file "$temp_file" && validate_config); then
         rm -f "$temp_file"
         echo "配置值校验失败，未保存。" >&2
         return 1
@@ -831,7 +1586,10 @@ set_config_value() {
     chmod 600 "$temp_file"
     mv "$temp_file" "$CONFIG_FILE"
     load_config
-    validate_config
+}
+
+set_config_value() {
+    set_config_value_raw "$1" "$2" || return 1
     if systemctl is-active --quiet adaptive-traffic.service 2>/dev/null; then
         systemctl restart adaptive-traffic.service
         echo "配置已保存，服务已重启应用。"
@@ -858,8 +1616,6 @@ configure_one() {
             ;;
         RATE_STAGES)
             [[ "$value" =~ ^[0-9]+([.][0-9]+)?:[0-9]+(,[0-9]+([.][0-9]+)?:[0-9]+)*$ ]] || { echo '格式示例：160:15,80:15,40:0'; return 1; }
-            RATE_STAGES="$value"
-            validate_config || return 1
             rhs="\"$value\""
             ;;
         RECOVERY_RATE_MBPS|DOWNLOAD_RX_FRACTION)
@@ -868,12 +1624,16 @@ configure_one() {
                 awk -v x="$value" 'BEGIN {exit !(x <= 10)}' || { echo "比例最大为 10。"; return 1; }
             fi
             ;;
-        RECOVERY_SECONDS|MAX_DOWNLOAD_BYTES_PER_HOUR)
-            [[ "$value" =~ ^[0-9]+$ ]] || { echo "请输入非负整数。"; return 1; }
+        RECOVERY_SECONDS|MAX_DOWNLOAD_BYTES_PER_HOUR|DOWNLOAD_TIMEOUT_SECONDS)
+            is_uint "$value" || { echo "请输入非负整数。"; return 1; }
             [ "$key" != RECOVERY_SECONDS ] || [ "$value" -gt 0 ] || { echo "恢复秒数必须大于 0。"; return 1; }
             ;;
         DIRECTION)
             [[ "$value" == egress || "$value" == both ]] || { echo "请输入 egress 或 both。"; return 1; }
+            rhs="\"$value\""
+            ;;
+        QDISC_TYPE)
+            [[ "$value" == auto || "$value" == cake || "$value" == tbf ]] || { echo "请输入 auto、cake 或 tbf。"; return 1; }
             rhs="\"$value\""
             ;;
         TRAFFIC_STATS_MODE)
@@ -885,11 +1645,15 @@ configure_one() {
             ;;
         DOWNLOAD_RATE_LIMIT)
             [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "请输入 Mbps 数字；输入 0 表示不限速。"; return 1; }
-            if awk -v x="$value" 'BEGIN {exit !(x == 0)}'; then rhs='""'; else rhs="\"$(awk -v mbps="$value" 'BEGIN {printf "%.0f", mbps*1000000/8}')\""; fi
+            if awk -v x="$value" 'BEGIN {exit !(x == 0)}'; then
+                rhs='""'
+            else
+                rhs="\"$(awk -v mbps="$value" 'BEGIN {printf "%.0f", mbps*1000000/8}')\""
+            fi
             ;;
         DOWNLOAD_URL)
-            [[ "$value" == https://* ]] || { echo "请输入 https:// 开头的 URL。"; return 1; }
-            rhs="\"$value\""
+            valid_url "$value" || { echo "请输入有效的 https:// URL（不含空白或引号）。"; return 1; }
+            rhs="'$value'"
             ;;
         *) echo "不支持修改此配置项。"; return 1 ;;
     esac
@@ -921,7 +1685,7 @@ port_list_menu() {
                 read -r -p "输入要添加的端口：" new_port
                 [[ "$new_port" =~ ^[1-9][0-9]*$ ]] && [ "$new_port" -le 65535 ] || { echo "端口无效。"; pause_menu; continue; }
                 [[ ",$PROXY_PORTS," != *",$new_port,"* ]] || { echo "端口已存在。"; pause_menu; continue; }
-                set_config_value PROXY_PORTS "\"$PROXY_PORTS,$new_port\""; pause_menu ;;
+                set_config_value PROXY_PORTS "\"$PROXY_PORTS,$new_port\"" || true; pause_menu ;;
             2)
                 read -r -p "输入要修改的序号（1 开始）：" index
                 read -r -p "输入新的端口：" new_port
@@ -932,7 +1696,7 @@ port_list_menu() {
                 [[ "$new_port" = "$old_port" || ",$PROXY_PORTS," != *",$new_port,"* ]] || { echo "新端口已存在。"; pause_menu; continue; }
                 ports[$((index - 1))]="$new_port"
                 updated="$(IFS=,; printf '%s' "${ports[*]}")"
-                set_config_value PROXY_PORTS "\"$updated\""; pause_menu ;;
+                set_config_value PROXY_PORTS "\"$updated\"" || true; pause_menu ;;
             3)
                 IFS=',' read -ra ports <<< "$PROXY_PORTS"
                 [ "${#ports[@]}" -gt 1 ] || { echo "至少保留一个端口。"; pause_menu; continue; }
@@ -940,11 +1704,11 @@ port_list_menu() {
                 [[ "$index" =~ ^[1-9][0-9]*$ ]] && [ "$index" -le "${#ports[@]}" ] || { echo "序号不存在。"; pause_menu; continue; }
                 unset 'ports[index-1]'
                 updated="$(IFS=,; printf '%s' "${ports[*]}")"
-                set_config_value PROXY_PORTS "\"$updated\""; pause_menu ;;
+                set_config_value PROXY_PORTS "\"$updated\"" || true; pause_menu ;;
             4)
                 read -r -p "输入逗号分隔端口列表（例如 49912,443）：" value
                 valid_port_list "$value" || { echo "端口列表无效或存在重复端口。"; pause_menu; continue; }
-                set_config_value PROXY_PORTS "\"$value\""; pause_menu ;;
+                set_config_value PROXY_PORTS "\"$value\"" || true; pause_menu ;;
             0) return 0 ;;
             *) echo "无效选项"; sleep 1 ;;
         esac
@@ -954,42 +1718,34 @@ port_list_menu() {
 reset_traffic_stats() {
     need_root
     load_config
-    local iface rx tx now hour month was_active confirm
+    local iface rx=0 tx=0 now hour month was_active confirm
     read -r -p "确认重置小时、本月和补充下载统计？配置与限速策略不会改变。输入 yes 继续：" confirm
     [ "$confirm" = yes ] || { echo "已取消。"; return 0; }
     iface="$(detect_iface)" || return 1
-    [ -n "$iface" ] || die "无法检测默认路由网卡"
+    [ -n "$iface" ] || { echo "无法检测默认路由网卡" >&2; return 1; }
     was_active=0
     if systemctl is-active --quiet adaptive-traffic.service 2>/dev/null; then
         was_active=1
         systemctl stop adaptive-traffic.service || { echo "停止服务失败，未重置统计。"; return 1; }
     fi
     if [ "$TRAFFIC_STATS_MODE" = port ]; then setup_port_counters "$iface"; fi
-    IFS=' ' read -r rx tx <<< "$(read_stats_counters "$iface")"
-    rx="${rx:-0}"; tx="${tx:-0}"
-    now="$(date +%s)"
-    hour="$(beijing_date +%Y%m%d%H)"
-    month="$(beijing_date +%Y%m)"
-    state_set MONTH "$month"
-    state_set MONTH_START_RX "$rx"
-    state_set MONTH_START_TX "$tx"
-    state_set MONTH_START_EPOCH "$now"
-    state_set MONTH_DOWNLOAD_BYTES 0
-    state_set MONTH_DOWNLOAD_CHECKS 0
-    state_set HOUR "$hour"
-    state_set HOUR_START_RX "$rx"
-    state_set HOUR_START_TX "$tx"
-    state_set HOUR_START_EPOCH "$now"
-    state_set HOUR_DOWNLOAD_BYTES 0
-    state_set STATS_IDENTITY "$(stats_identity "$iface")"
-    state_set DOWNLOAD_LAST_STATUS 未检查
-    state_set DOWNLOAD_LAST_DEFICIT_BYTES 0
-    state_set DOWNLOAD_LAST_BYTES 0
-    state_set DOWNLOAD_LAST_CHECK_EPOCH 0
-    state_set DOWNLOAD_LAST_FINISHED_EPOCH 0
-    state_set DOWNLOAD_LAST_CHECK_HOUR ''
-    state_set DOWNLOAD_TOTAL_BYTES 0
-    state_set DOWNLOAD_NEXT_CHECK_EPOCH "$((now + DOWNLOAD_CHECK_INTERVAL_SECONDS))"
+    read_stats_counters_vars "$iface" rx tx 2>/dev/null || { rx=0; tx=0; }
+    now_epoch_var now
+    beijing_hour_month_vars "$now" hour month
+
+    state_init_defaults
+    ST_STATS_SCHEMA=2
+    ST_STATS_IDENTITY="$(stats_identity "$iface")"
+    ST_LAST_STATS_RX="$rx"
+    ST_LAST_STATS_TX="$tx"
+    ST_MONTH="$month"
+    ST_MONTH_START_EPOCH="$now"
+    ST_HOUR="$hour"
+    ST_HOUR_START_EPOCH="$now"
+    ST_DOWNLOAD_NEXT_CHECK_EPOCH="$(next_hour_epoch "$now")"
+    state_save_all
+    rm -f "$DOWNLOAD_STATUS_FILE"
+
     log "流量统计已由管理菜单手动重置：北京时间 $hour，网卡=$iface，rx=$rx tx=$tx"
     echo "统计已重置：北京时间 $hour；小时、本月和补充下载累计从现在开始。"
     if [ "$was_active" -eq 1 ]; then
@@ -1022,14 +1778,16 @@ config_submenu() {
                     menu_option 3 "恢复阈值（当前：$RECOVERY_RATE_MBPS Mbps）"
                     menu_option 4 "恢复等待（当前：$RECOVERY_SECONDS 秒）"
                     menu_option 5 "限速方向（当前：$DIRECTION）"
+                    menu_option 6 "队列算法（当前：$QDISC_TYPE；auto/cake/tbf）"
                     menu_option 0 "返回配置菜单"
-                    read -r -p "请选择 [0-5]: " choice
+                    read -r -p "请选择 [0-6]: " choice
                     case "$choice" in
-                        1) configure_one IFACE "网卡名（输入 auto 自动检测）"; pause_menu ;;
-                        2) configure_one RATE_STAGES "分阶段速率 Mbps:秒数"; pause_menu ;;
-                        3) configure_one RECOVERY_RATE_MBPS "低于该吞吐率时开始恢复计时 (Mbps)"; pause_menu ;;
-                        4) configure_one RECOVERY_SECONDS "低速持续多少秒后恢复"; pause_menu ;;
-                        5) configure_one DIRECTION "输入 egress 或 both"; pause_menu ;;
+                        1) configure_one IFACE "网卡名（输入 auto 自动检测）" || true; pause_menu ;;
+                        2) configure_one RATE_STAGES "分阶段速率 Mbps:秒数" || true; pause_menu ;;
+                        3) configure_one RECOVERY_RATE_MBPS "低于该吞吐率时开始恢复计时 (Mbps)" || true; pause_menu ;;
+                        4) configure_one RECOVERY_SECONDS "低速持续多少秒后恢复" || true; pause_menu ;;
+                        5) configure_one DIRECTION "输入 egress 或 both" || true; pause_menu ;;
+                        6) configure_one QDISC_TYPE "队列算法（auto/cake/tbf）" || true; pause_menu ;;
                         0) break ;;
                         *) echo "无效选项"; sleep 1 ;;
                     esac
@@ -1049,32 +1807,37 @@ config_submenu() {
                     menu_option 5 "每小时最大补充量（当前：$MAX_DOWNLOAD_BYTES_PER_HOUR bytes；0 为不限）"
                     menu_option 6 "下载速度上限（当前：$rate_mbps Mbps；0 为不限）"
                     menu_option 7 "腾讯镜像下载 URL"
+                    menu_option 8 "单轮下载总超时（当前：$DOWNLOAD_TIMEOUT_SECONDS 秒；0 为不限）"
                     menu_option 0 "返回配置菜单"
-                    read -r -p "请选择 [0-7]: " choice
+                    read -r -p "请选择 [0-8]: " choice
                     case "$choice" in
-                        1) configure_one DOWNLOAD_ENABLED "启用自动下载补足？输入 true 或 false"; pause_menu ;;
-                        2) configure_one TRAFFIC_STATS_MODE "统计模式（interface 整卡，port 代理端口）"; pause_menu ;;
+                        1) configure_one DOWNLOAD_ENABLED "启用自动下载补足？输入 true 或 false" || true; pause_menu ;;
+                        2) configure_one TRAFFIC_STATS_MODE "统计模式（interface 整卡，port 代理端口）" || true; pause_menu ;;
                         3) port_list_menu ;;
-                        4) configure_one DOWNLOAD_RX_FRACTION "目标入站/出站比例（1.4 表示多 40%）"; pause_menu ;;
-                        5) configure_one MAX_DOWNLOAD_BYTES_PER_HOUR "每小时最大下载字节数（0 为不限）"; pause_menu ;;
-                        6) configure_one DOWNLOAD_RATE_LIMIT "下载限速 Mbps（40 表示 40 Mbps，0 为不限）"; pause_menu ;;
-                        7) configure_one DOWNLOAD_URL "下载 URL"; pause_menu ;;
+                        4) configure_one DOWNLOAD_RX_FRACTION "目标入站/出站比例（2 表示入站为出站的 2 倍）" || true; pause_menu ;;
+                        5) configure_one MAX_DOWNLOAD_BYTES_PER_HOUR "每小时最大下载字节数（0 为不限）" || true; pause_menu ;;
+                        6) configure_one DOWNLOAD_RATE_LIMIT "下载限速 Mbps（40 表示 40 Mbps，0 为不限）" || true; pause_menu ;;
+                        7) configure_one DOWNLOAD_URL "下载 URL" || true; pause_menu ;;
+                        8) configure_one DOWNLOAD_TIMEOUT_SECONDS "单轮下载总超时秒数（0 为不限）" || true; pause_menu ;;
                         0) break ;;
                         *) echo "无效选项"; sleep 1 ;;
                     esac
                 done
                 ;;
             3)
-                edit_config
+                edit_config || true
                 load_config
                 if validate_config; then
                     echo "配置校验通过。"
+                    if systemctl is-active --quiet adaptive-traffic.service 2>/dev/null; then
+                        echo "提示：返回主菜单选择“重启服务并应用配置”使其生效。"
+                    fi
                 else
                     echo "配置校验失败：服务不会应用当前无效配置，请修正后再重启。"
                 fi
                 pause_menu
                 ;;
-            4) reset_traffic_stats; pause_menu ;;
+            4) reset_traffic_stats || true; pause_menu ;;
             0) return 0 ;;
             *) echo "无效选项"; sleep 1 ;;
         esac
