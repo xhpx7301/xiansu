@@ -1389,23 +1389,25 @@ process_bandwidth_notices() (
 )
 
 record_bandwidth_alert() {
-    local kind="$1" detail="$2" now="$3" message
+    local kind="$1" detail="$2" now="$3" summary message
     [ "$ALERT_ENABLED" = true ] || return 1
+    summary="${detail//$'\n'/；}"
     ST_BW_LAST_ALERT_TYPE="$kind"
     ST_BW_LAST_ALERT_EPOCH="$now"
-    ST_BW_LAST_ALERT_DETAIL="$detail"
-    log "疑似${kind}链路异常：${detail}；需结合外部测速和阿里云监控确认"
-    message="[xiansu 疑似${kind}链路异常] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"请结合外部测速、阿里云监控和当前 tc 上限确认。"
+    ST_BW_LAST_ALERT_DETAIL="$summary"
+    log "疑似${kind}链路异常：${summary}；需结合外部测速和阿里云监控确认"
+    message="【疑似${kind}链路异常】"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"建议：请结合外部测速、阿里云监控和当前 tc 上限确认。"
     queue_bandwidth_notice alert "$message" "$now"
 }
 
 record_bandwidth_recovery() {
-    local kind="$1" detail="$2" now="$3" message
+    local kind="$1" detail="$2" now="$3" summary message
+    summary="${detail//$'\n'/；}"
     ST_BW_LAST_ALERT_TYPE="${kind}恢复"
     ST_BW_LAST_ALERT_EPOCH="$now"
-    ST_BW_LAST_ALERT_DETAIL="$detail"
-    log "${kind}链路疑似异常条件已解除：${detail}"
-    message="[xiansu ${kind}疑似异常解除] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"被动监控仅确认告警条件解除；链路能力仍需外部测速确认。"
+    ST_BW_LAST_ALERT_DETAIL="$summary"
+    log "${kind}链路疑似异常条件已解除：${summary}"
+    message="【${kind}疑似异常解除】"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"说明：被动监控仅确认告警条件解除，链路能力仍需外部测速确认。"
     queue_bandwidth_notice recovery "$message" "$now"
 }
 
@@ -1465,7 +1467,7 @@ update_outbound_alert_state() {
         if [ "$ST_BW_OUT_ACTIVE" -eq 0 ] && [ "$OUTBOUND_LOW_SEC" -ge "$ALERT_DURATION_SECONDS" ]; then
             ST_BW_OUT_ACTIVE=1
             ST_BW_OUT_START_EPOCH="$OUTBOUND_LOW_SINCE"
-            record_bandwidth_alert '出站' "${diag}；累计持续低速 ${OUTBOUND_LOW_SEC} 秒" "$now"
+            record_bandwidth_alert '出站' "告警阈值：< ${ALERT_LOW_MBPS} Mbps（累计持续 ${OUTBOUND_LOW_SEC} 秒）"$'\n'"${diag}" "$now"
             return 0
         fi
         return 1
@@ -1487,7 +1489,7 @@ update_outbound_alert_state() {
     if [ "$speed_ready" -eq 1 ]; then
         [ "$OUTBOUND_RECOVER_SINCE" -gt 0 ] || OUTBOUND_RECOVER_SINCE="$now"
         if [ $((now - OUTBOUND_RECOVER_SINCE)) -ge 30 ]; then
-            record_bandwidth_recovery '出站' "异常持续 $((now - ST_BW_OUT_START_EPOCH)) 秒；${diag}" "$now"
+            record_bandwidth_recovery '出站' "异常持续：$((now - ST_BW_OUT_START_EPOCH)) 秒（告警阈值 < ${ALERT_LOW_MBPS} Mbps）"$'\n'"${diag}" "$now"
             ST_BW_OUT_ACTIVE=0
             ST_BW_OUT_START_EPOCH=0
             OUTBOUND_RECOVER_SINCE=0
@@ -2387,7 +2389,7 @@ run() {
     local bw_signal_type='' bw_signal_epoch=0 bw_arg1='' bw_arg2='' bw_arg3='' bw_arg4='' bw_arg5='' bw_eff_text=''
     local alert_speed_bps=0 alert_speed_ready=0 port_alert_rx=0 port_alert_tx=0 port_alert_prev_tx=0 port_alert_prev_cs=0 port_alert_have_base=0
     local port_alert_idx=0 port_alert_samples=0 port_alert_bytes_sum=0 port_alert_cs_sum=0 port_alert_delta=0 port_alert_cs=0
-    local alert_port_text='' alert_diag='' alert_condition=0
+    local alert_port_text='' alert_tx15_text='' alert_queue_text='' alert_diag='' alert_diag_in='' alert_condition=0
     local -a win_out_arr=() win_ret_arr=() tx15_bytes_arr=() tx15_cs_arr=() port_alert_bytes_arr=() port_alert_cs_arr=()
 
     iface="$(detect_iface)" || die "无法检测默认路由网卡"
@@ -2732,7 +2734,10 @@ run() {
             if [ "$TRAFFIC_STATS_MODE" = port ] && [ "$alert_speed_ready" -eq 1 ]; then
                 alert_port_text="$(awk -v b="$alert_speed_bps" 'BEGIN {printf "%.2f Mbps", b/1000000}')"
             fi
-            alert_diag="代理端口出站 ${alert_port_text}，整卡出站15秒均速 $(awk -v b="$tx15_bps" 'BEGIN {printf "%.2f", b/1000000}') Mbps，代理发送队列 ${queued_bytes} B（${queued_count} 条连接），当前 tc 上限 ${applied_rate} Mbps，TCP 重传率 ${ST_RETRANS_PCT}%"
+            alert_tx15_text="$(awk -v b="$tx15_bps" 'BEGIN {printf "%.2f Mbps", b/1000000}')"
+            alert_queue_text="$(format_bytes "${queued_bytes:-0}")"
+            alert_diag="代理出站：${alert_port_text}"$'\n'"整卡出站：${alert_tx15_text}（15秒均速）"$'\n'"发送队列：${alert_queue_text}（${queued_count} 条连接）"$'\n'"当前 tc 上限：${applied_rate} Mbps | TCP 重传率：${ST_RETRANS_PCT}%"
+            alert_diag_in="代理出站：${alert_port_text} | 整卡出站：${alert_tx15_text}"$'\n'"发送队列：${alert_queue_text}（${queued_count} 条连接）"$'\n'"当前 tc 上限：${applied_rate} Mbps | TCP 重传率：${ST_RETRANS_PCT}%"
             alert_condition=0
             if [ "$alert_speed_ready" -eq 1 ] && [ "${queued_count:-0}" -gt 0 ] && [ "$alert_speed_bps" -lt "$alert_threshold_bps" ] && \
                 awk -v rate="$applied_rate" -v low="$ALERT_LOW_MBPS" 'BEGIN {exit !(rate >= low*5)}'; then
@@ -2748,15 +2753,18 @@ run() {
             IFS=' ' read -r bw_signal_type bw_signal_epoch bw_arg1 bw_arg2 bw_arg3 bw_arg4 bw_arg5 < "$BW_SIGNAL_FILE" || true
             rm -f "$BW_SIGNAL_FILE"
             if is_uint "$bw_signal_epoch" && [ $((now - bw_signal_epoch)) -ge 0 ] && [ $((now - bw_signal_epoch)) -le 120 ]; then
+                if [ -z "$alert_diag_in" ]; then
+                    alert_diag_in="当前 tc 上限：${applied_rate} Mbps | TCP 重传率：${ST_RETRANS_PCT}%"
+                fi
                 if [ "$bw_signal_type" = ALERT ] && [ "$ST_BW_IN_ACTIVE" -eq 0 ] && is_uint "$bw_arg1" && is_uint "$bw_arg2" && is_uint "$bw_arg3" ]; then
                     ST_BW_IN_ACTIVE=1
                     ST_BW_IN_START_EPOCH="$bw_signal_epoch"
                     bw_eff_text="$(if [ "$bw_arg3" -gt 0 ]; then awk -v b="$bw_arg3" 'BEGIN {printf "%.2f Mbps", b/1000000}'; else printf '不限速'; fi)"
-                    record_bandwidth_alert '入站' "补充下载经两个来源复核低速：${bw_arg4} $(awk -v b="$bw_arg1" 'BEGIN {printf "%.2f", b/1000000}') Mbps，${bw_arg5} $(awk -v b="$bw_arg2" 'BEGIN {printf "%.2f", b/1000000}') Mbps；本批有效下载上限 ${bw_eff_text}；${alert_diag}" "$now"
+                    record_bandwidth_alert '入站' "告警阈值：< ${ALERT_LOW_MBPS} Mbps（跨源复核连续低速）"$'\n'"来源 1（${bw_arg4}）：$(awk -v b="$bw_arg1" 'BEGIN {printf "%.2f", b/1000000}') Mbps"$'\n'"来源 2（${bw_arg5}）：$(awk -v b="$bw_arg2" 'BEGIN {printf "%.2f", b/1000000}') Mbps"$'\n'"有效下载上限：${bw_eff_text}"$'\n'"${alert_diag_in}" "$now"
                     state_dirty=1
                 elif [ "$bw_signal_type" = RECOVER ] && [ "$ST_BW_IN_ACTIVE" -eq 1 ] && is_uint "$bw_arg1" && is_uint "$bw_arg2" ]; then
                     bw_eff_text="$(if [ "$bw_arg2" -gt 0 ]; then awk -v b="$bw_arg2" 'BEGIN {printf "%.2f Mbps", b/1000000}'; else printf '不限速'; fi)"
-                    record_bandwidth_recovery '入站' "异常持续 $((now - ST_BW_IN_START_EPOCH)) 秒；${bw_arg3} 连续两批恢复，最近一批 $(awk -v b="$bw_arg1" 'BEGIN {printf "%.2f", b/1000000}') Mbps，有效下载上限 ${bw_eff_text}；${alert_diag}" "$now"
+                    record_bandwidth_recovery '入站' "异常持续：$((now - ST_BW_IN_START_EPOCH)) 秒（告警阈值 < ${ALERT_LOW_MBPS} Mbps）"$'\n'"恢复来源：${bw_arg3}（连续两批达标）"$'\n'"最近批次：$(awk -v b="$bw_arg1" 'BEGIN {printf "%.2f", b/1000000}') Mbps（有效上限 ${bw_eff_text}）"$'\n'"${alert_diag_in}" "$now"
                     ST_BW_IN_ACTIVE=0
                     ST_BW_IN_START_EPOCH=0
                     state_dirty=1
@@ -3335,7 +3343,7 @@ alert_submenu() {
                     echo "请先配置自建应用凭据文件：$ALERT_WECOM_APP_FILE"
                 elif [ "$ALERT_WECOM_MODE" = webhook ] && [ -z "$ALERT_WECOM_WEBHOOK" ]; then
                     echo "请先配置企业微信机器人 Webhook。"
-                elif send_wecom_text "[xiansu 测试提醒] $(hostname -s 2>/dev/null || printf '服务器') 企业微信通道正常"; then
+                elif send_wecom_text "【测试提醒】"$'\n'"企业微信通知通道正常"$'\n'"当前阈值：< ${ALERT_LOW_MBPS} Mbps（持续 ${ALERT_DURATION_SECONDS} 秒）"$'\n'"时间：$(format_full_time "$(date +%s)") 北京时间"; then
                     echo "测试消息已发送。"
                 else
                     echo "测试消息发送失败，请检查机器人地址和服务器出网。"

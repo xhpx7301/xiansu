@@ -13,12 +13,14 @@ ALERT_WECOM_MODE=app
 ALERT_COOLDOWN_SECONDS=3600
 ST_BW_LAST_SENT_EPOCH=0
 mock_calls="$test_dir/calls"
+mock_last_msg="$test_dir/last_msg"
 printf '0\n' > "$mock_calls"
 mock_fail_until=2
 log() { :; }
 sleep() { :; }
 send_wecom_text() {
     local count
+    printf '%s' "$1" > "$mock_last_msg"
     read -r count < "$mock_calls"
     count=$((count + 1))
     printf '%s\n' "$count" > "$mock_calls"
@@ -68,4 +70,17 @@ for expected in 10 13; do
 done
 [ ! -f "$notice" ]
 [ "$(find "$BW_NOTICE_DIR" -name 'failed.notice.*' | wc -l)" -eq 1 ]
-echo '通知队列、成功冷却、解除消息和失败重试测试通过'
+
+# 校验多行通知模板：不含 xiansu/主机名，正文多行，ST_BW_LAST_ALERT_DETAIL 为单行安全摘要
+rm -f "$BW_SENT_FILE"
+mock_fail_until=0
+record_bandwidth_alert '出站' "告警阈值：< 3 Mbps（累计持续 45 秒）"$'\n'"发送队列：144.73 KiB（1 条连接）" "$now"
+process_bandwidth_notices
+grep -q '^【疑似出站链路异常】$' "$mock_last_msg"
+grep -q '^告警阈值：< 3 Mbps（累计持续 45 秒）$' "$mock_last_msg"
+grep -q '^发送队列：144.73 KiB（1 条连接）$' "$mock_last_msg"
+! grep -qi 'xiansu' "$mock_last_msg"
+! grep -q "$(hostname -s 2>/dev/null || printf 'ali-sz')" "$mock_last_msg"
+[[ "$ST_BW_LAST_ALERT_DETAIL" != *$'\n'* ]]
+[[ "$ST_BW_LAST_ALERT_DETAIL" == *'；'* ]]
+echo '通知队列、多行模板、成功冷却、解除消息和失败重试测试通过'

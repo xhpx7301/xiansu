@@ -56,6 +56,7 @@ IFS=' ' read -r q_cnt q_bytes <<< "$(proxy_send_queue_stats)"
 
 # 3. update_outbound_alert_state：抖动容错、连续两次未命中归零、满时告警、30秒恢复
 ALERT_ENABLED=true
+ALERT_LOW_MBPS=3
 ALERT_DURATION_SECONDS=45
 ST_BW_OUT_ACTIVE=0
 ST_BW_OUT_START_EPOCH=0
