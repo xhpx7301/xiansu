@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.3.1"
+readonly SCRIPT_VERSION="2.4.0"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
@@ -18,6 +18,8 @@ readonly WORKER_CTRL_FILE="$CONFIG_DIR/worker.ctrl"
 readonly GEO_CACHE_FILE="$CONFIG_DIR/geo_cache.tsv"
 readonly SOURCE_HEALTH_FILE="$CONFIG_DIR/source_health.tsv"
 readonly BW_SIGNAL_FILE="$CONFIG_DIR/bandwidth.signal"
+readonly BW_NOTICE_DIR="$CONFIG_DIR/bandwidth-notices"
+readonly BW_SENT_FILE="$CONFIG_DIR/bandwidth-last-sent"
 readonly DEFAULT_DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
 readonly SERVICE_FILE="/etc/systemd/system/adaptive-traffic.service"
 readonly INSTALL_PATH="/usr/local/bin/adaptive-traffic.sh"
@@ -1069,6 +1071,10 @@ state_init_defaults() {
     ST_BW_LAST_ALERT_EPOCH=0
     ST_BW_LAST_ALERT_DETAIL='无'
     ST_BW_LAST_SENT_EPOCH=0
+    ST_BW_OUT_ACTIVE=0
+    ST_BW_OUT_START_EPOCH=0
+    ST_BW_IN_ACTIVE=0
+    ST_BW_IN_START_EPOCH=0
     # 兼容 v1.6.x 旧状态字段，用于无缝迁移
     ST_LEGACY_HOUR_START_RX=0
     ST_LEGACY_HOUR_START_TX=0
@@ -1116,6 +1122,10 @@ state_load_all() {
             BW_LAST_ALERT_EPOCH) ST_BW_LAST_ALERT_EPOCH="$v" ;;
             BW_LAST_ALERT_DETAIL) ST_BW_LAST_ALERT_DETAIL="$v" ;;
             BW_LAST_SENT_EPOCH) ST_BW_LAST_SENT_EPOCH="$v" ;;
+            BW_OUT_ACTIVE) ST_BW_OUT_ACTIVE="$v" ;;
+            BW_OUT_START_EPOCH) ST_BW_OUT_START_EPOCH="$v" ;;
+            BW_IN_ACTIVE) ST_BW_IN_ACTIVE="$v" ;;
+            BW_IN_START_EPOCH) ST_BW_IN_START_EPOCH="$v" ;;
             HOUR_START_RX) ST_LEGACY_HOUR_START_RX="$v" ;;
             HOUR_START_TX) ST_LEGACY_HOUR_START_TX="$v" ;;
             MONTH_START_RX) ST_LEGACY_MONTH_START_RX="$v" ;;
@@ -1148,6 +1158,10 @@ state_load_all() {
     is_uint "$ST_DOWNLOAD_COOLDOWN_UNTIL" || ST_DOWNLOAD_COOLDOWN_UNTIL=0
     is_uint "$ST_BW_LAST_ALERT_EPOCH" || ST_BW_LAST_ALERT_EPOCH=0
     is_uint "$ST_BW_LAST_SENT_EPOCH" || ST_BW_LAST_SENT_EPOCH=0
+    [[ "$ST_BW_OUT_ACTIVE" == 0 || "$ST_BW_OUT_ACTIVE" == 1 ]] || ST_BW_OUT_ACTIVE=0
+    is_uint "$ST_BW_OUT_START_EPOCH" || ST_BW_OUT_START_EPOCH=0
+    [[ "$ST_BW_IN_ACTIVE" == 0 || "$ST_BW_IN_ACTIVE" == 1 ]] || ST_BW_IN_ACTIVE=0
+    is_uint "$ST_BW_IN_START_EPOCH" || ST_BW_IN_START_EPOCH=0
     is_uint "$ST_LEGACY_HOUR_START_RX" || ST_LEGACY_HOUR_START_RX=0
     is_uint "$ST_LEGACY_HOUR_START_TX" || ST_LEGACY_HOUR_START_TX=0
     is_uint "$ST_LEGACY_MONTH_START_RX" || ST_LEGACY_MONTH_START_RX=0
@@ -1193,6 +1207,10 @@ BW_LAST_ALERT_TYPE=$ST_BW_LAST_ALERT_TYPE
 BW_LAST_ALERT_EPOCH=$ST_BW_LAST_ALERT_EPOCH
 BW_LAST_ALERT_DETAIL=$ST_BW_LAST_ALERT_DETAIL
 BW_LAST_SENT_EPOCH=$ST_BW_LAST_SENT_EPOCH
+BW_OUT_ACTIVE=$ST_BW_OUT_ACTIVE
+BW_OUT_START_EPOCH=$ST_BW_OUT_START_EPOCH
+BW_IN_ACTIVE=$ST_BW_IN_ACTIVE
+BW_IN_START_EPOCH=$ST_BW_IN_START_EPOCH
 EOF
     mv "$tmp" "$STATE_FILE"
 }
@@ -1290,6 +1308,86 @@ send_wecom_text() {
     [[ "$response" =~ \"errcode\"[[:space:]]*:[[:space:]]*0([,}]|$) ]]
 }
 
+sync_bandwidth_sent_epoch() {
+    local sent
+    [ -f "$BW_SENT_FILE" ] || return 1
+    read -r sent < "$BW_SENT_FILE" || return 1
+    is_uint "$sent" || return 1
+    if [ "$sent" -gt "$ST_BW_LAST_SENT_EPOCH" ]; then
+        ST_BW_LAST_SENT_EPOCH="$sent"
+        return 0
+    fi
+    return 1
+}
+
+queue_bandwidth_notice() {
+    local kind="$1" message="$2" now="$3" file
+    { [ "$ALERT_WECOM_MODE" = app ] || [ -n "$ALERT_WECOM_WEBHOOK" ]; } || return 0
+    mkdir -p "$BW_NOTICE_DIR"
+    chmod 700 "$BW_NOTICE_DIR"
+    file="$(mktemp "$BW_NOTICE_DIR/notice.${now}.XXXXXX")" || return 1
+    printf '%s\n0\n0\n%s\n%s\n' "$now" "$kind" "$message" > "$file"
+}
+
+process_bandwidth_notices() (
+    trap - EXIT INT TERM
+    [ -d "$BW_NOTICE_DIR" ] || return 0
+    exec 9> "$BW_NOTICE_DIR/.lock"
+    flock -n 9 || return 0
+    local file created attempts due kind message now sent try ok tmp
+    for file in "$BW_NOTICE_DIR"/notice.*; do
+        [ -f "$file" ] || continue
+        { read -r created; read -r attempts; read -r due; read -r kind; } < "$file"
+        is_uint "$created" && is_uint "$attempts" && is_uint "$due" || { rm -f "$file"; continue; }
+        now_epoch_var now
+        if [ $((now - created)) -gt 3600 ]; then
+            log "过期的企业微信提醒已丢弃（${kind}）"
+            rm -f "$file"
+            continue
+        fi
+        [ "$now" -ge "$due" ] || return 0
+        if [ "$kind" = alert ]; then
+            sent="$ST_BW_LAST_SENT_EPOCH"
+            if [ -f "$BW_SENT_FILE" ]; then
+                read -r sent < "$BW_SENT_FILE" || true
+                is_uint "$sent" || sent="$ST_BW_LAST_SENT_EPOCH"
+            fi
+            if [ $((now - sent)) -lt "$ALERT_COOLDOWN_SECONDS" ]; then
+                log "企业微信疑似限速提醒处于冷却期，已合并本次提醒"
+                rm -f "$file"
+                continue
+            fi
+        fi
+        message="$(tail -n +5 "$file")"
+        ok=0
+        for try in 1 2 3; do
+            attempts=$((attempts + 1))
+            if send_wecom_text "$message"; then ok=1; break; fi
+            [ "$try" -lt 3 ] && sleep 5
+        done
+        if [ "$ok" -eq 1 ]; then
+            now_epoch_var now
+            if [ "$kind" = alert ]; then
+                tmp="$(mktemp "$CONFIG_DIR/bandwidth-sent.XXXXXX")"
+                printf '%s\n' "$now" > "$tmp"
+                mv "$tmp" "$BW_SENT_FILE"
+            fi
+            log "企业微信${kind}提醒发送成功"
+            rm -f "$file"
+        elif [ "$attempts" -ge 9 ]; then
+            log "企业微信${kind}提醒累计尝试 ${attempts} 次仍失败，已停止重试"
+            mv "$file" "$BW_NOTICE_DIR/failed.${file##*/}"
+        else
+            now_epoch_var now
+            tmp="$(mktemp "$BW_NOTICE_DIR/retry.XXXXXX")"
+            printf '%s\n%s\n%s\n%s\n%s\n' "$created" "$attempts" "$((now + 60))" "$kind" "$message" > "$tmp"
+            mv "$tmp" "$file"
+            log "企业微信${kind}提醒发送失败，60 秒后重试（已尝试 ${attempts}/9 次）"
+            return 0
+        fi
+    done
+)
+
 record_bandwidth_alert() {
     local kind="$1" detail="$2" now="$3" message
     [ "$ALERT_ENABLED" = true ] || return 1
@@ -1297,11 +1395,18 @@ record_bandwidth_alert() {
     ST_BW_LAST_ALERT_EPOCH="$now"
     ST_BW_LAST_ALERT_DETAIL="$detail"
     log "疑似${kind}链路异常：${detail}；需结合外部测速和阿里云监控确认"
-    if { [ "$ALERT_WECOM_MODE" = app ] || [ -n "$ALERT_WECOM_WEBHOOK" ]; } && [ $((now - ST_BW_LAST_SENT_EPOCH)) -ge "$ALERT_COOLDOWN_SECONDS" ]; then
-        ST_BW_LAST_SENT_EPOCH="$now"
-        message="[xiansu 疑似${kind}链路异常] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"请结合外部测速、阿里云监控和当前 tc 上限确认。"
-        (send_wecom_text "$message" || log "企业微信疑似限速提醒发送失败，请检查机器人配置及网络") &
-    fi
+    message="[xiansu 疑似${kind}链路异常] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"请结合外部测速、阿里云监控和当前 tc 上限确认。"
+    queue_bandwidth_notice alert "$message" "$now"
+}
+
+record_bandwidth_recovery() {
+    local kind="$1" detail="$2" now="$3" message
+    ST_BW_LAST_ALERT_TYPE="${kind}恢复"
+    ST_BW_LAST_ALERT_EPOCH="$now"
+    ST_BW_LAST_ALERT_DETAIL="$detail"
+    log "${kind}链路疑似异常条件已解除：${detail}"
+    message="[xiansu ${kind}疑似异常解除] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"被动监控仅确认告警条件解除；链路能力仍需外部测速确认。"
+    queue_bandwidth_notice recovery "$message" "$now"
 }
 
 proxy_send_queue_stats() {
@@ -1316,9 +1421,9 @@ proxy_send_queue_stats() {
 }
 
 write_bandwidth_signal() {
-    local now="$1" bps="$2" tmp
+    local tmp IFS=' '
     tmp="$(mktemp "$CONFIG_DIR/bandwidth.XXXXXX")" || return 1
-    printf '%s %s\n' "$now" "$bps" > "$tmp"
+    printf '%s\n' "$*" > "$tmp"
     mv "$tmp" "$BW_SIGNAL_FILE"
 }
 
@@ -1487,7 +1592,9 @@ run_download_worker() {
     local downloaded=0 unit_bytes=0 batch=1 max_batch=50 round_start round_deadline now remaining_time
     local current_url='' resolved_ip='' url_host='' url_port='' failed_in_round='|' use_range=1 req_bytes=0
     local escaped_url='' batch_cfg batch_out batch_err curl_pid='' curl_ok=0 got=0 failed=0 timed_out=0 peak_paused=0
-    local congestion_aborted=0 cooldown_until=0 slow_batches=0 slow_source_switches=0 alert_slow_batches=0 alert_signaled=0 alert_threshold_bps=0 batch_bps=0
+    local congestion_aborted=0 cooldown_until=0 slow_batches=0 slow_source_switches=0 alert_slow_batches=0 alert_fast_batches=0 alert_signaled=0 alert_unverified=0 alert_threshold_bps=0 batch_bps=0
+    local alert_first_source_url='' alert_first_source_host='' alert_first_source_bps=0
+    local alert_next_url='' alert_next_ip='' alert_next_host='' alert_next_port='' alert_alt_found=0
     local batch_start_cs=0 batch_end_cs=0 batch_cs=0
     local final_status err_msg i busy_mode=0 busy_logged=0 eff_limit=0 pct=100 target_batch_bytes=33554432
     local min_cool=0 cool_sec=0 transient_fails=0
@@ -1496,13 +1603,17 @@ run_download_worker() {
     batch_cfg="$(mktemp "$CONFIG_DIR/curlcfg.XXXXXX")"
     batch_out="$(mktemp "$CONFIG_DIR/curlout.XXXXXX")"
     batch_err="$(mktemp "$CONFIG_DIR/curlerr.XXXXXX")"
+    WORKER_BATCH_CFG="$batch_cfg"
+    WORKER_BATCH_OUT="$batch_out"
+    WORKER_BATCH_ERR="$batch_err"
+    WORKER_CURL_PID=''
 
     worker_cleanup() {
-        if [ -n "${curl_pid:-}" ]; then
-            kill -TERM "$curl_pid" 2>/dev/null || true
-            wait "$curl_pid" 2>/dev/null || true
+        if [ -n "${WORKER_CURL_PID:-}" ]; then
+            kill -TERM "$WORKER_CURL_PID" 2>/dev/null || true
+            wait "$WORKER_CURL_PID" 2>/dev/null || true
         fi
-        rm -f "$batch_cfg" "$batch_out" "$batch_err"
+        rm -f -- "${WORKER_BATCH_CFG:-}" "${WORKER_BATCH_OUT:-}" "${WORKER_BATCH_ERR:-}"
     }
     trap worker_cleanup EXIT
     trap 'exit 143' INT TERM
@@ -1611,8 +1722,10 @@ run_download_worker() {
         read_uptime_cs_var batch_start_cs
         curl "${curl_args[@]}" -K "$batch_cfg" > "$batch_out" 2>"$batch_err" &
         curl_pid=$!
+        WORKER_CURL_PID="$curl_pid"
         if wait "$curl_pid"; then curl_ok=1; else curl_ok=0; fi
         curl_pid=""
+        WORKER_CURL_PID=''
         read_uptime_cs_var batch_end_cs
         batch_cs=$((batch_end_cs - batch_start_cs))
         [ "$batch_cs" -gt 0 ] || batch_cs=1
@@ -1672,18 +1785,65 @@ run_download_worker() {
         transient_fails=0
         [ "$got" -gt 0 ] || break
 
-        # 有实际下载需求、且未主动压到低速时，连续三个有效批次低于阈值才发出疑似入站信号。
-        if [ "$ALERT_ENABLED" = true ] && [ "$eff_limit" -ge 625000 ] && [ "$deficit" -gt 0 ] && [ "$batch_cs" -ge 200 ] && [ "$got" -ge 65536 ]; then
+        # 入站需两个不同下载源各连续三个有效低速批次；单源低速只记日志。
+        if [ "$ALERT_ENABLED" = true ] && [ "$eff_limit" -ge 625000 ] && [ "$batch_cs" -ge 200 ] && [ "$got" -ge 65536 ]; then
             batch_bps=$((got * 800 / batch_cs))
-            if [ "$batch_bps" -lt "$alert_threshold_bps" ]; then
+            if [ "$batch_bps" -lt "$alert_threshold_bps" ] && [ "$deficit" -gt 0 ]; then
+                alert_fast_batches=0
                 alert_slow_batches=$((alert_slow_batches + 1))
                 if [ "$alert_slow_batches" -ge 3 ] && [ "$alert_signaled" -eq 0 ]; then
                     now_epoch_var now
-                    write_bandwidth_signal "$now" "$batch_bps" || true
-                    alert_signaled=1
+                    if [ -z "$alert_first_source_url" ]; then
+                        alert_first_source_url="$current_url"
+                        alert_first_source_host="$url_host"
+                        alert_first_source_bps="$batch_bps"
+                        failed_in_round+="${current_url}|"
+                        alert_alt_found=0
+                        while select_next_download_source "$now" "$failed_in_round" alert_next_url alert_next_ip alert_next_host alert_next_port; do
+                            if [ "$alert_next_host" != "$alert_first_source_host" ]; then
+                                alert_alt_found=1
+                                break
+                            fi
+                            failed_in_round+="${alert_next_url}|"
+                        done
+                        if [ "$alert_alt_found" -eq 1 ]; then
+                            current_url="$alert_next_url"
+                            resolved_ip="$alert_next_ip"
+                            url_host="$alert_next_host"
+                            url_port="$alert_next_port"
+                            escaped_url="${current_url//\\/\\\\}"
+                            escaped_url="${escaped_url//\"/\\\"}"
+                            unit_bytes=0
+                            use_range=1
+                            slow_batches=0
+                            alert_slow_batches=0
+                            log "下载源 ${alert_first_source_host} 连续 3 批低于 ${ALERT_LOW_MBPS} Mbps，切换 ${url_host} 复核入站"
+                            continue
+                        fi
+                        if [ "$alert_unverified" -eq 0 ]; then
+                            log "下载源 ${alert_first_source_host} 低速，但无第二个可用来源，暂不发送疑似入站限速提醒"
+                            alert_unverified=1
+                        fi
+                    elif [ "$url_host" != "$alert_first_source_host" ]; then
+                        write_bandwidth_signal ALERT "$now" "$alert_first_source_bps" "$batch_bps" "$((eff_limit * 8))" "$alert_first_source_host" "$url_host" || true
+                        alert_signaled=1
+                    fi
                 fi
             else
                 alert_slow_batches=0
+                if [ "$batch_bps" -ge "$alert_threshold_bps" ] && { [ "$alert_signaled" -eq 1 ] || [ "$ST_BW_IN_ACTIVE" -eq 1 ]; }; then
+                    alert_fast_batches=$((alert_fast_batches + 1))
+                    if [ "$alert_fast_batches" -ge 2 ]; then
+                        now_epoch_var now
+                        write_bandwidth_signal RECOVER "$now" "$batch_bps" "$((eff_limit * 8))" "$url_host" || true
+                        alert_signaled=0
+                        ST_BW_IN_ACTIVE=0
+                        alert_fast_batches=0
+                        alert_first_source_url=''
+                    fi
+                else
+                    alert_fast_batches=0
+                fi
             fi
         fi
 
@@ -2049,13 +2209,16 @@ show_dashboard() {
         elif [ "$ALERT_WECOM_MODE" = webhook ] && [ -n "$ALERT_WECOM_WEBHOOK" ]; then
             alert_channel='群机器人'
         fi
-        printf '疑似限速监控：%s已开启%s（< %s Mbps；出站 %s 秒 / 入站 3 批）| 企业微信：%s\n' \
+        printf '疑似限速监控：%s已开启%s（< %s Mbps；出站 %s 秒 / 入站双源各 3 批）| 企业微信：%s\n' \
             "$green" "$reset" "$ALERT_LOW_MBPS" "$ALERT_DURATION_SECONDS" "$alert_channel"
     else
         printf '疑似限速监控：%s已关闭%s\n' "$dim" "$reset"
     fi
     if [ "$ST_BW_LAST_ALERT_EPOCH" -gt 0 ]; then
-        printf '最近疑似告警：%s%s%s | %s | %s\n' "$yellow" "$ST_BW_LAST_ALERT_TYPE" "$reset" "$(format_full_time "$ST_BW_LAST_ALERT_EPOCH")" "$ST_BW_LAST_ALERT_DETAIL"
+        printf '最近链路事件：%s%s%s | %s | %s\n' "$yellow" "$ST_BW_LAST_ALERT_TYPE" "$reset" "$(format_full_time "$ST_BW_LAST_ALERT_EPOCH")" "$ST_BW_LAST_ALERT_DETAIL"
+    fi
+    if [ "$ST_BW_OUT_ACTIVE" -eq 1 ] || [ "$ST_BW_IN_ACTIVE" -eq 1 ]; then
+        printf '疑似异常待解除：出站 %s | 入站 %s\n' "$([ "$ST_BW_OUT_ACTIVE" -eq 1 ] && printf '是' || printf '否')" "$([ "$ST_BW_IN_ACTIVE" -eq 1 ] && printf '是' || printf '否')"
     fi
     if [ "$RECOVERY_MODE" = gradual ]; then
         printf '高载降挡：≥ %s%s Mbps%s | 渐进回血：< %s%s Mbps%s（%s%sx%s，底挡缓冲 %s%ss%s）| 北京时间：%s%s%s\n' \
@@ -2100,6 +2263,7 @@ run() {
     have tc || die "缺少 iproute2（tc 命令）"
     have awk || die "缺少 awk"
     have curl || die "缺少 curl"
+    have flock || die "缺少 flock（util-linux）"
     load_config
     validate_config || die "配置校验失败，请检查 $CONFIG_FILE"
 
@@ -2114,8 +2278,12 @@ run() {
     local win_idx=0 win_out_sum=0 win_ret_sum=0 tx15_idx=0 tx15_bytes_sum=0 tx15_cs_sum=0 tx15_bps=0
     local retrans_win=30 retrans_min_bps=0 retrans_trigger_x10=80 retrans_clear_x10=30 retrans_trigger_cs=1500
     local retrans_pct_x10=0 retrans_pct_str='0.0' retrans_high_cs=0 retrans_alert=0 active_flow=0
-    local busy_mode=0 new_busy_mode=0 i last_alert_probe=0 alert_threshold_bps=0 outbound_low_since=0 outbound_alerted=0 queued_count=0 queued_bytes=0 bw_signal_epoch=0 bw_signal_bps=0
-    local -a win_out_arr=() win_ret_arr=() tx15_bytes_arr=() tx15_cs_arr=()
+    local busy_mode=0 new_busy_mode=0 i last_alert_probe=0 alert_threshold_bps=0 outbound_low_since=0 outbound_recover_since=0 queued_count=0 queued_bytes=0
+    local bw_signal_type='' bw_signal_epoch=0 bw_arg1='' bw_arg2='' bw_arg3='' bw_arg4='' bw_arg5=''
+    local alert_speed_bps=0 alert_speed_ready=0 port_alert_rx=0 port_alert_tx=0 port_alert_prev_tx=0 port_alert_prev_cs=0 port_alert_have_base=0
+    local port_alert_idx=0 port_alert_samples=0 port_alert_bytes_sum=0 port_alert_cs_sum=0 port_alert_delta=0 port_alert_cs=0
+    local alert_port_text='' alert_diag='' alert_condition=0
+    local -a win_out_arr=() win_ret_arr=() tx15_bytes_arr=() tx15_cs_arr=() port_alert_bytes_arr=() port_alert_cs_arr=()
 
     iface="$(detect_iface)" || die "无法检测默认路由网卡"
     [ -n "$iface" ] || die "无法检测默认路由网卡"
@@ -2161,12 +2329,20 @@ run() {
         tx15_bytes_arr[i]=0
         tx15_cs_arr[i]=0
     done
+    for ((i = 0; i < 3; i++)); do
+        port_alert_bytes_arr[i]=0
+        port_alert_cs_arr[i]=0
+    done
     if [ "$RETRANS_ENABLED" = true ] && read_tcp_snmp_vars prev_out prev_ret; then
         snmp_ok=1
     fi
 
     read_counters_vars "$iface" prev_raw_rx prev_raw_tx
     read_uptime_cs_var prev_cs
+    if [ "$TRAFFIC_STATS_MODE" = port ] && read_port_counters_vars port_alert_rx port_alert_prev_tx; then
+        port_alert_prev_cs="$prev_cs"
+        port_alert_have_base=1
+    fi
     now_epoch_var now
     beijing_hour_month_vars "$now" hour month
     identity="$(stats_identity "$iface")"
@@ -2187,6 +2363,8 @@ run() {
 
     state_load_all
     rm -f "$BW_SIGNAL_FILE"
+    [ "$ST_BW_OUT_ACTIVE" -eq 0 ] || [ "$ST_BW_OUT_START_EPOCH" -gt 0 ] || ST_BW_OUT_START_EPOCH="$now"
+    [ "$ST_BW_IN_ACTIVE" -eq 0 ] || [ "$ST_BW_IN_START_EPOCH" -gt 0 ] || ST_BW_IN_START_EPOCH="$now"
 
     # 清理异常退出遗留的“下载中”状态
     if [ "$ST_DOWNLOAD_LAST_STATUS" = "下载中" ]; then
@@ -2409,26 +2587,93 @@ run() {
         # 低吞吐本身不能说明限速：必须同时有代理 TCP 发送队列持续积压。
         if [ "$ALERT_ENABLED" = true ] && [ $((now - last_alert_probe)) -ge 5 ]; then
             last_alert_probe="$now"
+            alert_speed_bps="$tx15_bps"
+            alert_speed_ready=1
+            if [ "$TRAFFIC_STATS_MODE" = port ]; then
+                alert_speed_ready=0
+                if read_port_counters_vars port_alert_rx port_alert_tx; then
+                    if [ "$port_alert_have_base" -eq 1 ] && [ "$port_alert_tx" -ge "$port_alert_prev_tx" ]; then
+                        port_alert_delta=$((port_alert_tx - port_alert_prev_tx))
+                        port_alert_cs=$((now_cs - port_alert_prev_cs))
+                        [ "$port_alert_cs" -gt 0 ] || port_alert_cs=100
+                        port_alert_bytes_sum=$((port_alert_bytes_sum - port_alert_bytes_arr[port_alert_idx] + port_alert_delta))
+                        port_alert_cs_sum=$((port_alert_cs_sum - port_alert_cs_arr[port_alert_idx] + port_alert_cs))
+                        port_alert_bytes_arr[port_alert_idx]="$port_alert_delta"
+                        port_alert_cs_arr[port_alert_idx]="$port_alert_cs"
+                        port_alert_idx=$(((port_alert_idx + 1) % 3))
+                        [ "$port_alert_samples" -ge 3 ] || port_alert_samples=$((port_alert_samples + 1))
+                        if [ "$port_alert_samples" -ge 3 ] && [ "$port_alert_cs_sum" -gt 0 ]; then
+                            alert_speed_bps=$((port_alert_bytes_sum * 800 / port_alert_cs_sum))
+                            alert_speed_ready=1
+                        fi
+                    else
+                        port_alert_samples=0
+                        port_alert_bytes_sum=0
+                        port_alert_cs_sum=0
+                    fi
+                    port_alert_prev_tx="$port_alert_tx"
+                    port_alert_prev_cs="$now_cs"
+                    port_alert_have_base=1
+                else
+                    port_alert_have_base=0
+                    port_alert_samples=0
+                    port_alert_bytes_sum=0
+                    port_alert_cs_sum=0
+                fi
+            fi
             IFS=' ' read -r queued_count queued_bytes <<< "$(proxy_send_queue_stats)"
-            if [ "${queued_count:-0}" -gt 0 ] && [ "$tx15_bps" -lt "$alert_threshold_bps" ] && \
+            alert_port_text='未启用端口统计'
+            if [ "$TRAFFIC_STATS_MODE" = port ] && [ "$alert_speed_ready" -eq 1 ]; then
+                alert_port_text="$(awk -v b="$alert_speed_bps" 'BEGIN {printf "%.2f Mbps", b/1000000}')"
+            fi
+            alert_diag="代理端口出站 ${alert_port_text}，整卡出站15秒均速 $(awk -v b="$tx15_bps" 'BEGIN {printf "%.2f", b/1000000}') Mbps，代理发送队列 ${queued_bytes} B，当前 tc 上限 ${applied_rate} Mbps，TCP 重传率 ${ST_RETRANS_PCT}%"
+            alert_condition=0
+            if [ "$alert_speed_ready" -eq 1 ] && [ "${queued_count:-0}" -gt 0 ] && [ "$alert_speed_bps" -lt "$alert_threshold_bps" ] && \
                 awk -v rate="$applied_rate" -v low="$ALERT_LOW_MBPS" 'BEGIN {exit !(rate >= low*5)}'; then
+                alert_condition=1
+            fi
+            if [ "$alert_condition" -eq 1 ]; then
+                outbound_recover_since=0
                 [ "$outbound_low_since" -gt 0 ] || outbound_low_since="$now"
-                if [ "$outbound_alerted" -eq 0 ] && [ $((now - outbound_low_since)) -ge "$ALERT_DURATION_SECONDS" ]; then
-                    record_bandwidth_alert '出站' "代理发送队列 ${queued_bytes} B 持续积压；15 秒出站均速 $(awk -v b="$tx15_bps" 'BEGIN {printf "%.2f", b/1000000}') Mbps，当前 tc 上限 ${applied_rate} Mbps，TCP 重传率 ${ST_RETRANS_PCT}%" "$now"
-                    outbound_alerted=1
+                if [ "$ST_BW_OUT_ACTIVE" -eq 0 ] && [ $((now - outbound_low_since)) -ge "$ALERT_DURATION_SECONDS" ]; then
+                    ST_BW_OUT_ACTIVE=1
+                    ST_BW_OUT_START_EPOCH="$outbound_low_since"
+                    record_bandwidth_alert '出站' "${alert_diag}；持续低速 ${ALERT_DURATION_SECONDS} 秒" "$now"
                     state_dirty=1
                 fi
             else
                 outbound_low_since=0
-                outbound_alerted=0
+                if [ "$ST_BW_OUT_ACTIVE" -eq 1 ] && [ "$alert_speed_ready" -eq 1 ]; then
+                    [ "$outbound_recover_since" -gt 0 ] || outbound_recover_since="$now"
+                    if [ $((now - outbound_recover_since)) -ge 30 ]; then
+                        record_bandwidth_recovery '出站' "异常持续 $((now - ST_BW_OUT_START_EPOCH)) 秒；${alert_diag}" "$now"
+                        ST_BW_OUT_ACTIVE=0
+                        ST_BW_OUT_START_EPOCH=0
+                        outbound_recover_since=0
+                        state_dirty=1
+                    fi
+                else
+                    outbound_recover_since=0
+                fi
             fi
+            if sync_bandwidth_sent_epoch; then state_dirty=1; fi
+            (process_bandwidth_notices || true) &
         fi
         if [ -f "$BW_SIGNAL_FILE" ]; then
-            IFS=' ' read -r bw_signal_epoch bw_signal_bps < "$BW_SIGNAL_FILE" || true
+            IFS=' ' read -r bw_signal_type bw_signal_epoch bw_arg1 bw_arg2 bw_arg3 bw_arg4 bw_arg5 < "$BW_SIGNAL_FILE" || true
             rm -f "$BW_SIGNAL_FILE"
-            if is_uint "$bw_signal_epoch" && is_uint "$bw_signal_bps" && [ $((now - bw_signal_epoch)) -ge 0 ] && [ $((now - bw_signal_epoch)) -le 120 ]; then
-                record_bandwidth_alert '入站' "补充下载连续 3 批低速；最近一批 $(awk -v b="$bw_signal_bps" 'BEGIN {printf "%.2f", b/1000000}') Mbps，配置下载上限约 $(awk -v b="${DOWNLOAD_RATE_LIMIT:-0}" 'BEGIN {printf "%.1f", b*8/1000000}') Mbps" "$now" || true
-                state_dirty=1
+            if is_uint "$bw_signal_epoch" && [ $((now - bw_signal_epoch)) -ge 0 ] && [ $((now - bw_signal_epoch)) -le 120 ]; then
+                if [ "$bw_signal_type" = ALERT ] && [ "$ST_BW_IN_ACTIVE" -eq 0 ] && is_uint "$bw_arg1" && is_uint "$bw_arg2" && is_uint "$bw_arg3" ]; then
+                    ST_BW_IN_ACTIVE=1
+                    ST_BW_IN_START_EPOCH="$bw_signal_epoch"
+                    record_bandwidth_alert '入站' "补充下载经两个来源复核低速：${bw_arg4} $(awk -v b="$bw_arg1" 'BEGIN {printf "%.2f", b/1000000}') Mbps，${bw_arg5} $(awk -v b="$bw_arg2" 'BEGIN {printf "%.2f", b/1000000}') Mbps；本批有效下载上限 $(awk -v b="$bw_arg3" 'BEGIN {printf "%.2f", b/1000000}') Mbps；${alert_diag}" "$now"
+                    state_dirty=1
+                elif [ "$bw_signal_type" = RECOVER ] && [ "$ST_BW_IN_ACTIVE" -eq 1 ] && is_uint "$bw_arg1" && is_uint "$bw_arg2" ]; then
+                    record_bandwidth_recovery '入站' "异常持续 $((now - ST_BW_IN_START_EPOCH)) 秒；${bw_arg3} 连续两批恢复，最近一批 $(awk -v b="$bw_arg1" 'BEGIN {printf "%.2f", b/1000000}') Mbps，有效下载上限 $(awk -v b="$bw_arg2" 'BEGIN {printf "%.2f", b/1000000}') Mbps；${alert_diag}" "$now"
+                    ST_BW_IN_ACTIVE=0
+                    ST_BW_IN_START_EPOCH=0
+                    state_dirty=1
+                fi
             fi
         fi
 
