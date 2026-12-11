@@ -22,6 +22,7 @@
 - 下载内容写入 `/dev/null`，不会在硬盘上累积下载文件；日志文件达到 5 MiB 自动轮转。
 - 支持通过 IFB 对入站和出站同时限速。
 - `xs` 首页提供终端状态面板，集中显示服务、网卡、队列算法、小时流量、当前限速阶段和入站补充缺口。
+- 被动监控疑似链路低速：代理出站持续有发送队列积压且低于阈值，或补充下载连续三个有效批次低速时，在首页和日志记录，并可推送企业微信群机器人。
 
 ## 环境要求
 
@@ -87,7 +88,7 @@ sudo systemctl restart adaptive-traffic.service
 4. 重启服务并应用配置
 5. 查看实时 systemd 日志
 6. 查看网卡和 `tc` 限速统计
-7. 配置管理二级菜单：限速策略、恢复条件、整卡/端口统计模式、代理端口管理、流量补充、下载限速，以及重置小时、本月和补充统计
+7. 配置管理二级菜单：限速策略、恢复条件、整卡/端口统计模式、代理端口管理、流量补充、疑似限速监控与企业微信提醒、下载限速，以及重置小时、本月和补充统计
 8. 从 GitHub 获取最新脚本并自动重启服务
 9. 卸载服务、脚本和 `xs` 快捷命令
 
@@ -148,7 +149,20 @@ DOWNLOAD_CONGESTION_BACKOFF=true
 DOWNLOAD_CONGESTION_RATIO_PCT=40
 DOWNLOAD_CONGESTION_SLOW_BATCHES=3
 DOWNLOAD_CONGESTION_COOLDOWN_SECONDS=1800
+ALERT_ENABLED=true
+ALERT_LOW_MBPS=1
+ALERT_DURATION_SECONDS=60
+ALERT_COOLDOWN_SECONDS=3600
+ALERT_WECOM_WEBHOOK=""
 ```
+
+## 疑似限速监控与企业微信提醒
+
+在 `xs → 配置管理 → 疑似限速监控与企业微信提醒` 中设置企业微信群机器人的完整 Webhook 地址，然后使用菜单中的测试消息确认通道可用。Webhook 保存在服务器的 `/etc/adaptive-traffic/config.env`，不要提交到 GitHub。未填写地址时，本地监控仍会在首页和服务日志显示最近疑似告警。
+
+默认低速阈值为 `1 Mbps`。出站告警需要代理 TCP 连接发送队列至少积压 `256 KiB`、15 秒出站平均速率低于阈值，且当前脚本的 `tc` 上限至少为阈值的 5 倍；这些条件连续满足约 `60 秒` 才告警。入站告警只在每小时补充下载实际运行时判断，需要连续 3 个至少 2 秒、至少 64 KiB 的有效批次低于阈值。企业微信推送默认至少间隔 1 小时，避免重复刷屏。
+
+这是**疑似链路异常提醒**，无法单独确定阿里云是否对实例限速。空闲时低吞吐不会触发出站告警；没有补充任务时不会主动下载测速。单个客户端慢速、下载源拥堵、丢包或脚本自身限速也可能影响结果。收到提醒后，结合 `xs` 显示的当前 `tc` 上限、重传率、阿里云控制台带宽曲线与其他网络的实际传输测试判断。[阿里云轻量实例监控](https://help.aliyun.com/zh/simple-application-server/user-guide/view-instance-monitoring-information/)可查看带宽与流量；[阿里云资源限制说明](https://help.aliyun.com/zh/simple-application-server/product-overview/limits)指出套餐带宽为峰值上限，不是业务承诺值。
 
 开启补充流量并应用目标比例：
 

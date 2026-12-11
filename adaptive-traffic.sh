@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.2.0"
+readonly SCRIPT_VERSION="2.3.0"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
@@ -17,6 +17,7 @@ readonly DOWNLOAD_STATUS_FILE="$CONFIG_DIR/download.status"
 readonly WORKER_CTRL_FILE="$CONFIG_DIR/worker.ctrl"
 readonly GEO_CACHE_FILE="$CONFIG_DIR/geo_cache.tsv"
 readonly SOURCE_HEALTH_FILE="$CONFIG_DIR/source_health.tsv"
+readonly BW_SIGNAL_FILE="$CONFIG_DIR/bandwidth.signal"
 readonly DEFAULT_DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
 readonly SERVICE_FILE="/etc/systemd/system/adaptive-traffic.service"
 readonly INSTALL_PATH="/usr/local/bin/adaptive-traffic.sh"
@@ -151,6 +152,7 @@ load_config_from_file() {
         DOWNLOAD_CONGESTION_BACKOFF DOWNLOAD_CONGESTION_RATIO_PCT \
         DOWNLOAD_CONGESTION_SLOW_BATCHES DOWNLOAD_CONGESTION_COOLDOWN_SECONDS \
         DOWNLOAD_CN_PREFLIGHT DOWNLOAD_CN_STRICT
+    unset ALERT_ENABLED ALERT_LOW_MBPS ALERT_DURATION_SECONDS ALERT_COOLDOWN_SECONDS ALERT_WECOM_WEBHOOK
     # shellcheck disable=SC1090
     . "$cfg_file"
     IFACE="${IFACE:-}"
@@ -200,6 +202,11 @@ load_config_from_file() {
     DOWNLOAD_CONGESTION_COOLDOWN_SECONDS="${DOWNLOAD_CONGESTION_COOLDOWN_SECONDS:-1800}"
     DOWNLOAD_CN_PREFLIGHT="${DOWNLOAD_CN_PREFLIGHT:-true}"
     DOWNLOAD_CN_STRICT="${DOWNLOAD_CN_STRICT:-false}"
+    ALERT_ENABLED="${ALERT_ENABLED:-true}"
+    ALERT_LOW_MBPS="${ALERT_LOW_MBPS:-1}"
+    ALERT_DURATION_SECONDS="${ALERT_DURATION_SECONDS:-60}"
+    ALERT_COOLDOWN_SECONDS="${ALERT_COOLDOWN_SECONDS:-3600}"
+    ALERT_WECOM_WEBHOOK="${ALERT_WECOM_WEBHOOK:-}"
 }
 
 load_config() {
@@ -276,6 +283,13 @@ DOWNLOAD_CONGESTION_BACKOFF=true
 DOWNLOAD_CONGESTION_RATIO_PCT=40
 DOWNLOAD_CONGESTION_SLOW_BATCHES=3
 DOWNLOAD_CONGESTION_COOLDOWN_SECONDS=1800
+# 被动疑似限速告警：代理发送队列持续积压且出站低速，或补充下载连续低速
+ALERT_ENABLED=true
+ALERT_LOW_MBPS=1
+ALERT_DURATION_SECONDS=60
+ALERT_COOLDOWN_SECONDS=3600
+# 企业微信群机器人 Webhook；留空时只在 xs 首页和服务日志记录
+ALERT_WECOM_WEBHOOK=""
 EOF
         log "已创建默认配置：$CONFIG_FILE"
     fi
@@ -631,6 +645,21 @@ validate_config() {
     fi
     if [[ "$DOWNLOAD_ENABLED" != true && "$DOWNLOAD_ENABLED" != false ]]; then
         echo "配置错误：DOWNLOAD_ENABLED 必须是 true 或 false" >&2; err=1
+    fi
+    if [[ "$ALERT_ENABLED" != true && "$ALERT_ENABLED" != false ]]; then
+        echo "配置错误：ALERT_ENABLED 必须是 true 或 false" >&2; err=1
+    fi
+    if ! is_num "$ALERT_LOW_MBPS" || ! awk -v x="$ALERT_LOW_MBPS" 'BEGIN {exit !(x > 0 && x <= 10)}'; then
+        echo "配置错误：ALERT_LOW_MBPS 必须在 (0, 10] Mbps" >&2; err=1
+    fi
+    if ! is_uint "$ALERT_DURATION_SECONDS" || [ "$ALERT_DURATION_SECONDS" -lt 15 ] || [ "$ALERT_DURATION_SECONDS" -gt 600 ]; then
+        echo "配置错误：ALERT_DURATION_SECONDS 必须在 15 到 600 秒" >&2; err=1
+    fi
+    if ! is_uint "$ALERT_COOLDOWN_SECONDS" || [ "$ALERT_COOLDOWN_SECONDS" -lt 60 ]; then
+        echo "配置错误：ALERT_COOLDOWN_SECONDS 必须不少于 60 秒" >&2; err=1
+    fi
+    if [ -n "$ALERT_WECOM_WEBHOOK" ] && ! [[ "$ALERT_WECOM_WEBHOOK" =~ ^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+$ ]]; then
+        echo "配置错误：ALERT_WECOM_WEBHOOK 必须是企业微信机器人完整 HTTPS 地址" >&2; err=1
     fi
     if [[ "$RECOVERY_MODE" != gradual && "$RECOVERY_MODE" != reset ]]; then
         echo "配置错误：RECOVERY_MODE 必须是 gradual 或 reset" >&2; err=1
@@ -1027,6 +1056,10 @@ state_init_defaults() {
     ST_DOWNLOAD_TOTAL_BYTES=0
     ST_DOWNLOAD_NEXT_CHECK_EPOCH=0
     ST_DOWNLOAD_COOLDOWN_UNTIL=0
+    ST_BW_LAST_ALERT_TYPE='无'
+    ST_BW_LAST_ALERT_EPOCH=0
+    ST_BW_LAST_ALERT_DETAIL='无'
+    ST_BW_LAST_SENT_EPOCH=0
     # 兼容 v1.6.x 旧状态字段，用于无缝迁移
     ST_LEGACY_HOUR_START_RX=0
     ST_LEGACY_HOUR_START_TX=0
@@ -1070,6 +1103,10 @@ state_load_all() {
             DOWNLOAD_TOTAL_BYTES) ST_DOWNLOAD_TOTAL_BYTES="$v" ;;
             DOWNLOAD_NEXT_CHECK_EPOCH) ST_DOWNLOAD_NEXT_CHECK_EPOCH="$v" ;;
             DOWNLOAD_COOLDOWN_UNTIL) ST_DOWNLOAD_COOLDOWN_UNTIL="$v" ;;
+            BW_LAST_ALERT_TYPE) ST_BW_LAST_ALERT_TYPE="$v" ;;
+            BW_LAST_ALERT_EPOCH) ST_BW_LAST_ALERT_EPOCH="$v" ;;
+            BW_LAST_ALERT_DETAIL) ST_BW_LAST_ALERT_DETAIL="$v" ;;
+            BW_LAST_SENT_EPOCH) ST_BW_LAST_SENT_EPOCH="$v" ;;
             HOUR_START_RX) ST_LEGACY_HOUR_START_RX="$v" ;;
             HOUR_START_TX) ST_LEGACY_HOUR_START_TX="$v" ;;
             MONTH_START_RX) ST_LEGACY_MONTH_START_RX="$v" ;;
@@ -1100,6 +1137,8 @@ state_load_all() {
     is_uint "$ST_DOWNLOAD_TOTAL_BYTES" || ST_DOWNLOAD_TOTAL_BYTES=0
     is_uint "$ST_DOWNLOAD_NEXT_CHECK_EPOCH" || ST_DOWNLOAD_NEXT_CHECK_EPOCH=0
     is_uint "$ST_DOWNLOAD_COOLDOWN_UNTIL" || ST_DOWNLOAD_COOLDOWN_UNTIL=0
+    is_uint "$ST_BW_LAST_ALERT_EPOCH" || ST_BW_LAST_ALERT_EPOCH=0
+    is_uint "$ST_BW_LAST_SENT_EPOCH" || ST_BW_LAST_SENT_EPOCH=0
     is_uint "$ST_LEGACY_HOUR_START_RX" || ST_LEGACY_HOUR_START_RX=0
     is_uint "$ST_LEGACY_HOUR_START_TX" || ST_LEGACY_HOUR_START_TX=0
     is_uint "$ST_LEGACY_MONTH_START_RX" || ST_LEGACY_MONTH_START_RX=0
@@ -1141,8 +1180,56 @@ DOWNLOAD_LAST_CHECK_HOUR=$ST_DOWNLOAD_LAST_CHECK_HOUR
 DOWNLOAD_TOTAL_BYTES=$ST_DOWNLOAD_TOTAL_BYTES
 DOWNLOAD_NEXT_CHECK_EPOCH=$ST_DOWNLOAD_NEXT_CHECK_EPOCH
 DOWNLOAD_COOLDOWN_UNTIL=$ST_DOWNLOAD_COOLDOWN_UNTIL
+BW_LAST_ALERT_TYPE=$ST_BW_LAST_ALERT_TYPE
+BW_LAST_ALERT_EPOCH=$ST_BW_LAST_ALERT_EPOCH
+BW_LAST_ALERT_DETAIL=$ST_BW_LAST_ALERT_DETAIL
+BW_LAST_SENT_EPOCH=$ST_BW_LAST_SENT_EPOCH
 EOF
     mv "$tmp" "$STATE_FILE"
+}
+
+send_wecom_text() {
+    local message="$1" escaped response
+    [ -n "$ALERT_WECOM_WEBHOOK" ] || return 1
+    escaped="${message//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    escaped="${escaped//$'\n'/\\n}"
+    response="$(curl -fsS --connect-timeout 4 --max-time 8 -H 'Content-Type: application/json; charset=utf-8' \
+        --data-binary "{\"msgtype\":\"text\",\"text\":{\"content\":\"$escaped\"}}" \
+        "$ALERT_WECOM_WEBHOOK" 2>/dev/null)" || return 1
+    [[ "$response" =~ \"errcode\"[[:space:]]*:[[:space:]]*0([,}]|$) ]]
+}
+
+record_bandwidth_alert() {
+    local kind="$1" detail="$2" now="$3" message
+    [ "$ALERT_ENABLED" = true ] || return 1
+    ST_BW_LAST_ALERT_TYPE="$kind"
+    ST_BW_LAST_ALERT_EPOCH="$now"
+    ST_BW_LAST_ALERT_DETAIL="$detail"
+    log "疑似${kind}链路异常：${detail}；需结合外部测速和阿里云监控确认"
+    if [ -n "$ALERT_WECOM_WEBHOOK" ] && [ $((now - ST_BW_LAST_SENT_EPOCH)) -ge "$ALERT_COOLDOWN_SECONDS" ]; then
+        ST_BW_LAST_SENT_EPOCH="$now"
+        message="[xiansu 疑似${kind}链路异常] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"请结合外部测速、阿里云监控和当前 tc 上限确认。"
+        (send_wecom_text "$message" || log "企业微信疑似限速提醒发送失败，请检查机器人配置及网络") &
+    fi
+}
+
+proxy_send_queue_stats() {
+    have ss || { printf '0 0\n'; return; }
+    local sockets
+    sockets="$(ss -Htn state established 2>/dev/null || true)"
+    printf '%s\n' "$sockets" | awk -v csv="$PROXY_PORTS" '
+        BEGIN {split(csv, p, ","); for (i in p) ports[p[i]]=1}
+        {local_port=$4; sub(/^.*:/, "", local_port); if (ports[local_port] && $3+0 >= 262144) {count++; bytes+=$3}}
+        END {printf "%d %d\n", count, bytes}
+    '
+}
+
+write_bandwidth_signal() {
+    local now="$1" bps="$2" tmp
+    tmp="$(mktemp "$CONFIG_DIR/bandwidth.XXXXXX")" || return 1
+    printf '%s %s\n' "$now" "$bps" > "$tmp"
+    mv "$tmp" "$BW_SIGNAL_FILE"
 }
 
 format_bytes() {
@@ -1310,7 +1397,7 @@ run_download_worker() {
     local downloaded=0 unit_bytes=0 batch=1 max_batch=50 round_start round_deadline now remaining_time
     local current_url='' resolved_ip='' url_host='' url_port='' failed_in_round='|' use_range=1 req_bytes=0
     local escaped_url='' batch_cfg batch_out batch_err curl_pid='' curl_ok=0 got=0 failed=0 timed_out=0 peak_paused=0
-    local congestion_aborted=0 cooldown_until=0 slow_batches=0 slow_source_switches=0
+    local congestion_aborted=0 cooldown_until=0 slow_batches=0 slow_source_switches=0 alert_slow_batches=0 alert_signaled=0 alert_threshold_bps=0 batch_bps=0
     local batch_start_cs=0 batch_end_cs=0 batch_cs=0
     local final_status err_msg i busy_mode=0 busy_logged=0 eff_limit=0 pct=100 target_batch_bytes=33554432
     local min_cool=0 cool_sec=0 transient_fails=0
@@ -1331,6 +1418,7 @@ run_download_worker() {
     trap 'exit 143' INT TERM
 
     now_epoch_var round_start
+    alert_threshold_bps="$(awk -v mbps="$ALERT_LOW_MBPS" 'BEGIN {printf "%.0f", mbps*1000000}')"
     round_deadline=0
     if [ "$DOWNLOAD_TIMEOUT_SECONDS" -gt 0 ]; then
         round_deadline=$((round_start + DOWNLOAD_TIMEOUT_SECONDS))
@@ -1493,6 +1581,21 @@ run_download_worker() {
         fi
         transient_fails=0
         [ "$got" -gt 0 ] || break
+
+        # 有实际下载需求、且未主动压到低速时，连续三个有效批次低于阈值才发出疑似入站信号。
+        if [ "$ALERT_ENABLED" = true ] && [ "$eff_limit" -ge 625000 ] && [ "$deficit" -gt 0 ] && [ "$batch_cs" -ge 200 ] && [ "$got" -ge 65536 ]; then
+            batch_bps=$((got * 800 / batch_cs))
+            if [ "$batch_bps" -lt "$alert_threshold_bps" ]; then
+                alert_slow_batches=$((alert_slow_batches + 1))
+                if [ "$alert_slow_batches" -ge 3 ] && [ "$alert_signaled" -eq 0 ]; then
+                    now_epoch_var now
+                    write_bandwidth_signal "$now" "$batch_bps" || true
+                    alert_signaled=1
+                fi
+            else
+                alert_slow_batches=0
+            fi
+        fi
 
         if [ "$DOWNLOAD_CONGESTION_BACKOFF" = true ] && [ "$eff_limit" -gt 0 ] && [ "$deficit" -gt 0 ] && [ "$batch_cs" -ge 200 ] && [ "$got" -ge 65536 ]; then
             if (( got * 10000 < eff_limit * batch_cs * DOWNLOAD_CONGESTION_RATIO_PCT )); then
@@ -1705,7 +1808,7 @@ cleanup_run() {
     ST_RETRANS_PCT="0.0"
     ST_RETRANS_ALERT=0
     state_save_all 2>/dev/null || true
-    rm -f "$PID_FILE" "$DOWNLOAD_PID_FILE" "$WORKER_CTRL_FILE"
+    rm -f "$PID_FILE" "$DOWNLOAD_PID_FILE" "$WORKER_CTRL_FILE" "$BW_SIGNAL_FILE"
     RUN_IFACE=''
 }
 
@@ -1849,6 +1952,15 @@ show_dashboard() {
     printf '生效阶段：%s%s%s\n' "$cyan" "$(format_rate_stages "$active_stages_disp")" "$reset"
     printf '重传自保：%s%s%s（≥%s%%/%ss 应急 ≤%sM）| CAKE：%s%sms/%s%s\n' \
         "$retrans_color" "$retrans_label" "$reset" "$RETRANS_TRIGGER_PCT" "$RETRANS_TRIGGER_SECONDS" "$RETRANS_EMERGENCY_MBPS" "$cyan" "$CAKE_RTT_MS" "$CAKE_OVERHEAD" "$reset"
+    if [ "$ALERT_ENABLED" = true ]; then
+        printf '疑似限速监控：%s已开启%s（< %s Mbps；出站 %s 秒 / 入站 3 批）| 企业微信：%s\n' \
+            "$green" "$reset" "$ALERT_LOW_MBPS" "$ALERT_DURATION_SECONDS" "$([ -n "$ALERT_WECOM_WEBHOOK" ] && printf '已配置' || printf '未配置')"
+    else
+        printf '疑似限速监控：%s已关闭%s\n' "$dim" "$reset"
+    fi
+    if [ "$ST_BW_LAST_ALERT_EPOCH" -gt 0 ]; then
+        printf '最近疑似告警：%s%s%s | %s | %s\n' "$yellow" "$ST_BW_LAST_ALERT_TYPE" "$reset" "$(format_full_time "$ST_BW_LAST_ALERT_EPOCH")" "$ST_BW_LAST_ALERT_DETAIL"
+    fi
     if [ "$RECOVERY_MODE" = gradual ]; then
         printf '高载降挡：≥ %s%s Mbps%s | 渐进回血：< %s%s Mbps%s（%s%sx%s，底挡缓冲 %s%ss%s）| 北京时间：%s%s%s\n' \
             "$yellow" "$ACTIVE_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$cyan" "$RECOVERY_DECAY_RATIO" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
@@ -1906,7 +2018,7 @@ run() {
     local win_idx=0 win_out_sum=0 win_ret_sum=0 tx15_idx=0 tx15_bytes_sum=0 tx15_cs_sum=0 tx15_bps=0
     local retrans_win=30 retrans_min_bps=0 retrans_trigger_x10=80 retrans_clear_x10=30 retrans_trigger_cs=1500
     local retrans_pct_x10=0 retrans_pct_str='0.0' retrans_high_cs=0 retrans_alert=0 active_flow=0
-    local busy_mode=0 new_busy_mode=0 i
+    local busy_mode=0 new_busy_mode=0 i last_alert_probe=0 alert_threshold_bps=0 outbound_low_since=0 outbound_alerted=0 queued_count=0 queued_bytes=0 bw_signal_epoch=0 bw_signal_bps=0
     local -a win_out_arr=() win_ret_arr=() tx15_bytes_arr=() tx15_cs_arr=()
 
     iface="$(detect_iface)" || die "无法检测默认路由网卡"
@@ -1934,6 +2046,7 @@ run() {
 
     active_threshold_bps="$(awk -v m="$ACTIVE_RATE_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
     recovery_threshold_bps="$(awk -v m="$RECOVERY_RATE_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
+    alert_threshold_bps="$(awk -v m="$ALERT_LOW_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
     recovery_cs=$((RECOVERY_SECONDS * 100))
     decay_ratio_pct="$(awk -v r="$RECOVERY_DECAY_RATIO" 'BEGIN {printf "%.0f", r*100}')"
     [ "$decay_ratio_pct" -gt 0 ] || decay_ratio_pct=100
@@ -1977,6 +2090,7 @@ run() {
     fi
 
     state_load_all
+    rm -f "$BW_SIGNAL_FILE"
 
     # 清理异常退出遗留的“下载中”状态
     if [ "$ST_DOWNLOAD_LAST_STATUS" = "下载中" ]; then
@@ -2084,6 +2198,7 @@ run() {
     last_state_flush="$now"
     last_port_poll="$now"
     last_qdisc_check="$now"
+    last_alert_probe="$now"
     state_save_all
 
     log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，队列=${ACTIVE_QDISC_LABEL}（配置=$QDISC_TYPE，CAKE_RTT=${CAKE_RTT_MS}ms/${CAKE_OVERHEAD}），当前时段=${active_profile}，生效阶段=${active_stages}，晚高峰=${PEAK_ENABLED}(${PEAK_WINDOW})，重传自保=${RETRANS_ENABLED}(≥${RETRANS_TRIGGER_PCT}%/${RETRANS_TRIGGER_SECONDS}s->${RETRANS_EMERGENCY_MBPS}M)，降挡≥${ACTIVE_RATE_MBPS}M/回血<${RECOVERY_RATE_MBPS}M（${RECOVERY_MODE} ${RECOVERY_DECAY_RATIO}x，缓冲${RECOVERY_SECONDS}s），初始限速=${applied_rate} Mbps，目标倍率=$DOWNLOAD_RX_FRACTION"
@@ -2194,6 +2309,32 @@ run() {
             sample_bytes="$d_tx"
         fi
         sample_bps=$((sample_bytes * 800 / dt_cs))
+
+        # 低吞吐本身不能说明限速：必须同时有代理 TCP 发送队列持续积压。
+        if [ "$ALERT_ENABLED" = true ] && [ $((now - last_alert_probe)) -ge 5 ]; then
+            last_alert_probe="$now"
+            IFS=' ' read -r queued_count queued_bytes <<< "$(proxy_send_queue_stats)"
+            if [ "${queued_count:-0}" -gt 0 ] && [ "$tx15_bps" -lt "$alert_threshold_bps" ] && \
+                awk -v rate="$applied_rate" -v low="$ALERT_LOW_MBPS" 'BEGIN {exit !(rate >= low*5)}'; then
+                [ "$outbound_low_since" -gt 0 ] || outbound_low_since="$now"
+                if [ "$outbound_alerted" -eq 0 ] && [ $((now - outbound_low_since)) -ge "$ALERT_DURATION_SECONDS" ]; then
+                    record_bandwidth_alert '出站' "代理发送队列 ${queued_bytes} B 持续积压；15 秒出站均速 $(awk -v b="$tx15_bps" 'BEGIN {printf "%.2f", b/1000000}') Mbps，当前 tc 上限 ${applied_rate} Mbps，TCP 重传率 ${ST_RETRANS_PCT}%" "$now"
+                    outbound_alerted=1
+                    state_dirty=1
+                fi
+            else
+                outbound_low_since=0
+                outbound_alerted=0
+            fi
+        fi
+        if [ -f "$BW_SIGNAL_FILE" ]; then
+            IFS=' ' read -r bw_signal_epoch bw_signal_bps < "$BW_SIGNAL_FILE" || true
+            rm -f "$BW_SIGNAL_FILE"
+            if is_uint "$bw_signal_epoch" && is_uint "$bw_signal_bps" && [ $((now - bw_signal_epoch)) -ge 0 ] && [ $((now - bw_signal_epoch)) -le 120 ]; then
+                record_bandwidth_alert '入站' "补充下载连续 3 批低速；最近一批 $(awk -v b="$bw_signal_bps" 'BEGIN {printf "%.2f", b/1000000}') Mbps，配置下载上限约 $(awk -v b="${DOWNLOAD_RATE_LIMIT:-0}" 'BEGIN {printf "%.1f", b*8/1000000}') Mbps" "$now" || true
+                state_dirty=1
+            fi
+        fi
 
         if [ "$sample_bps" -ge "$active_threshold_bps" ]; then
             low_rate_cs=0
@@ -2619,7 +2760,7 @@ configure_one() {
             [[ "$value" =~ ^[0-9]+([.][0-9]+)?:[0-9]+(,[0-9]+([.][0-9]+)?:[0-9]+)*$ ]] || { echo '格式示例：160:15,120:15,80:25,60:0'; return 1; }
             rhs="\"$value\""
             ;;
-        PEAK_ENABLED|RETRANS_ENABLED|DOWNLOAD_BUSY_AVOID|DOWNLOAD_CONGESTION_BACKOFF|DOWNLOAD_CN_PREFLIGHT|DOWNLOAD_CN_STRICT)
+        PEAK_ENABLED|RETRANS_ENABLED|DOWNLOAD_BUSY_AVOID|DOWNLOAD_CONGESTION_BACKOFF|DOWNLOAD_CN_PREFLIGHT|DOWNLOAD_CN_STRICT|ALERT_ENABLED)
             [[ "$value" == true || "$value" == false ]] || { echo "请输入 true 或 false。"; return 1; }
             ;;
         PEAK_WINDOW)
@@ -2654,6 +2795,15 @@ configure_one() {
             ;;
         DOWNLOAD_CONGESTION_COOLDOWN_SECONDS)
             is_uint "$value" && [ "$value" -le 7200 ] || { echo "请输入 0 到 7200 的整数。"; return 1; }
+            ;;
+        ALERT_LOW_MBPS)
+            is_num "$value" && awk -v x="$value" 'BEGIN {exit !(x > 0 && x <= 10)}' || { echo "请输入 (0, 10] Mbps。"; return 1; }
+            ;;
+        ALERT_DURATION_SECONDS)
+            is_uint "$value" && [ "$value" -ge 15 ] && [ "$value" -le 600 ] || { echo "请输入 15 到 600 秒。"; return 1; }
+            ;;
+        ALERT_COOLDOWN_SECONDS)
+            is_uint "$value" && [ "$value" -ge 60 ] || { echo "冷却时间至少 60 秒。"; return 1; }
             ;;
         ACTIVE_RATE_MBPS|RECOVERY_RATE_MBPS|DOWNLOAD_RX_FRACTION|RECOVERY_DECAY_RATIO)
             [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "请输入非负数字。"; return 1; }
@@ -2711,6 +2861,54 @@ configure_one() {
         *) echo "不支持修改此配置项。"; return 1 ;;
     esac
     set_config_value "$key" "$rhs"
+}
+
+configure_wecom_webhook() {
+    local value
+    read -r -s -p "粘贴企业微信群机器人完整 Webhook（输入 clear 清空，留空取消）：" value
+    echo
+    [ -n "$value" ] || { echo "未修改。"; return 0; }
+    if [ "$value" = clear ]; then
+        set_config_value ALERT_WECOM_WEBHOOK '""'
+        return
+    fi
+    [[ "$value" =~ ^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+$ ]] || { echo "Webhook 地址格式无效。"; return 1; }
+    set_config_value ALERT_WECOM_WEBHOOK "\"$value\""
+}
+
+alert_submenu() {
+    local choice
+    while true; do
+        clear 2>/dev/null || true
+        load_config
+        echo "====== 疑似限速监控与提醒 ======"
+        menu_option 1 "监控开关（当前：$ALERT_ENABLED）"
+        menu_option 2 "低速阈值（当前：< $ALERT_LOW_MBPS Mbps）"
+        menu_option 3 "持续时间（当前：$ALERT_DURATION_SECONDS 秒）"
+        menu_option 4 "提醒冷却（当前：$ALERT_COOLDOWN_SECONDS 秒）"
+        menu_option 5 "配置企业微信群机器人（当前：$([ -n "$ALERT_WECOM_WEBHOOK" ] && printf '已配置' || printf '未配置')）"
+        menu_option 6 "发送企业微信测试消息"
+        menu_option 0 "返回配置菜单"
+        read -r -p "请选择 [0-6]: " choice
+        case "$choice" in
+            1) configure_one ALERT_ENABLED "启用疑似限速监控？true/false" || true; pause_menu ;;
+            2) configure_one ALERT_LOW_MBPS "低速阈值 Mbps" || true; pause_menu ;;
+            3) configure_one ALERT_DURATION_SECONDS "出站持续低速秒数" || true; pause_menu ;;
+            4) configure_one ALERT_COOLDOWN_SECONDS "企业微信提醒最短间隔秒数" || true; pause_menu ;;
+            5) configure_wecom_webhook || true; pause_menu ;;
+            6)
+                if [ -z "$ALERT_WECOM_WEBHOOK" ]; then
+                    echo "请先配置企业微信机器人 Webhook。"
+                elif send_wecom_text "[xiansu 测试提醒] $(hostname -s 2>/dev/null || printf '服务器') 企业微信通道正常"; then
+                    echo "测试消息已发送。"
+                else
+                    echo "测试消息发送失败，请检查机器人地址和服务器出网。"
+                fi
+                pause_menu ;;
+            0) return 0 ;;
+            *) echo "无效选项"; sleep 1 ;;
+        esac
+    done
 }
 
 port_list_menu() {
@@ -2817,9 +3015,10 @@ config_submenu() {
         menu_option 2 "不对等流量补充"
         menu_option 3 "编辑完整原始配置"
         menu_option 4 "重置小时、本月和补充统计"
+        menu_option 5 "疑似限速监控与企业微信提醒"
         menu_option 0 "返回主菜单"
         echo
-        read -r -p "请选择 [0-4]: " category
+        read -r -p "请选择 [0-5]: " category
         case "$category" in
             1)
                 while true; do
@@ -2925,6 +3124,7 @@ config_submenu() {
                 pause_menu
                 ;;
             4) reset_traffic_stats || true; pause_menu ;;
+            5) alert_submenu ;;
             0) return 0 ;;
             *) echo "无效选项"; sleep 1 ;;
         esac
