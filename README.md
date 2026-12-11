@@ -16,7 +16,7 @@
 - 按北京时间每月 1 日 00:00 重置月度统计，显示本月累计入站、出站、当前缺口和实际补充流量。
 - 默认目标为：入站流量达到出站流量的 `2` 倍，即入站比出站多 100%。
 - 发现入站缺口后，在后台异步子进程中从配置的腾讯 npm 镜像批量复用连接（HTTP Keep-Alive / HTTP/2）下载文件补足，不阻塞每秒限速采样，并按整轮总耗时执行超时控制。
-- 补充下载支持多源轮询与大陆 IP 归属防污染预检（主源腾讯 npm 镜像 + 4 个微信官方大陆 CDN 备用源并配合有界 `Range` 分段拉取；拉取前优先校验系统 DNS 与阿里 DoH 解析是否为中国大陆全局 IP，命中并绑定 `--resolve` 直连，非大陆/污染源自动冷却 30 分钟并无缝切换备用源）。
+- 补充下载支持多源轮询与大陆 IP 归属防污染预检（主源腾讯 npm 镜像 + 华为云、阿里云及微信官方大陆 CDN 跨厂商备用源并配合有界 `Range` 分段拉取；拉取前优先校验系统 DNS 与阿里 DoH 解析是否为中国大陆全局 IP，命中并绑定 `--resolve` 直连，非大陆/污染源自动冷却 30 分钟并无缝切换备用源）。
 - 补充下载同时支持晚高峰自动控速（`PEAK_DOWNLOAD_MODE="half"` 默认折半）、速率随机抖动（`70%–100%`）、批间随机冷却、业务出站高负载避让，以及基于**实际下载速率衰减**的入站拥塞长退避（连续 3 批实测速率低于目标速率 40% 时提前中止本轮并进入 15–30 分钟冷却）。
 - 补充下载默认上限为 `3750000` 字节/秒（约 `30 Mbps`，晚高峰折半约 `15 Mbps`）。
 - 下载内容写入 `/dev/null`，不会在硬盘上累积下载文件；日志文件达到 5 MiB 自动轮转。
@@ -137,7 +137,7 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
-DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
+DOWNLOAD_BACKUP_URLS='https://mirrors.huaweicloud.com/debian/ls-lR.gz,https://mirrors.aliyun.com/debian/ls-lR.gz,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb'
 DOWNLOAD_CN_PREFLIGHT=true
 DOWNLOAD_CN_STRICT=false
 DOWNLOAD_RATE_LIMIT="3750000"
@@ -150,8 +150,8 @@ DOWNLOAD_CONGESTION_RATIO_PCT=40
 DOWNLOAD_CONGESTION_SLOW_BATCHES=3
 DOWNLOAD_CONGESTION_COOLDOWN_SECONDS=1800
 ALERT_ENABLED=true
-ALERT_LOW_MBPS=1
-ALERT_DURATION_SECONDS=60
+ALERT_LOW_MBPS=3
+ALERT_DURATION_SECONDS=45
 ALERT_COOLDOWN_SECONDS=3600
 ALERT_WECOM_MODE="webhook"
 ALERT_WECOM_WEBHOOK=""
@@ -173,9 +173,9 @@ ALERT_WECOM_WEBHOOK=""
 
 自建应用模式在 `/etc/adaptive-traffic/config.env` 设置 `ALERT_WECOM_MODE="app"`，需要 `python3`。脚本会缓存 access_token，并在 token 失效时刷新重试；若企业微信返回无效接收成员，会把测试判为失败。凭据文件权限应为 `600`，不要提交到 GitHub。未配置通知渠道时，本地监控仍会在首页和服务日志显示最近疑似告警。
 
-默认低速阈值为 `1 Mbps`。出站告警需要代理 TCP 连接发送队列至少积压 `256 KiB`、15 秒出站平均速率低于阈值，且当前脚本的 `tc` 上限至少为阈值的 5 倍；这些条件连续满足约 `60 秒` 才告警。代理端口统计模式使用端口出站计数判断低速，同时在通知中列出整卡速度；整卡模式仍用整卡速度。UDP 连接没有 TCP 发送队列，不能触发这项被动出站告警。出站告警条件连续解除 30 秒后发送解除通知。
+默认低速阈值为 `3 Mbps`（可配置范围 `(0, 20] Mbps`），默认持续时间为 `45 秒`。出站告警需要满足以下条件：代理 TCP 连接存在有效发送队列积压（单条连接发送队列达到根据内核 `tcp_notsent_lowat` 自适应计算的门槛 `32~128 KiB`，或至少 2 条连接合计积压达到 `≥ 192 KiB`）、15 秒出站平均速率低于阈值，且当前脚本的 `tc` 上限至少为阈值的 5 倍；每 5 秒采样累加满 `45 秒` 触发告警（允许偶发 1 次瞬时采样抖动，连续 2 次未命中则清零重计）。代理端口统计模式使用端口出站计数判断低速，同时在通知中列出整卡速度；整卡模式仍用整卡速度。UDP 连接没有 TCP 发送队列，不能触发这项被动出站告警。出站告警条件连续解除 30 秒后发送解除通知。
 
-入站告警只在每小时补充下载实际运行时判断：两个不同下载来源分别连续 3 个有效批次低于阈值才告警，每批至少 2 秒且至少收到 64 KiB；无法换源时只记日志，不发入站告警。后续连续两批恢复到阈值以上时发送条件解除通知。通知列出两个来源的实测速率、本批实际下载上限、代理端口及整卡出站速度、发送队列、当前 `tc` 上限。企业微信异常提醒默认至少间隔 1 小时；条件解除通知不受该冷却限制。消息发送失败后会有限重试，只有成功才计入冷却；待发送消息在服务重启后仍可继续处理，超过 1 小时的旧消息会丢弃。通知队列位于 `/etc/adaptive-traffic/bandwidth-notices/`，需要 `flock`（util-linux）。
+入站告警只在每小时补充下载实际运行时判断（要求本批不限速或有效下载上限不低于告警阈值的 `1.5` 倍）：两个不同下载来源分别连续 3 个有效批次低于阈值才告警，低速检测要求每批至少 2 秒且至少收到 64 KiB，且进入低速复核后会自动缩小单批下载与 Range 上限（`512 KiB~2 MiB`）避免真限速时卡死超时；无法换源时只记日志，不发入站告警。后续连续两批恢复到阈值以上（≥ 2 秒且 ≥ 64 KiB，或高速下载 ≥ 50 ms 且 ≥ 256 KiB）时发送条件解除通知。通知列出两个来源的实测速率、本批实际下载上限、代理端口及整卡出站速度、发送队列、当前 `tc` 上限。企业微信异常提醒默认至少间隔 1 小时；条件解除通知不受该冷却限制。消息发送失败后会有限重试，只有成功才计入冷却；待发送消息在服务重启后仍可继续处理，超过 1 小时的旧消息会丢弃。通知队列位于 `/etc/adaptive-traffic/bandwidth-notices/`，需要 `flock`（util-linux）。
 
 这是**疑似链路异常提醒**，无法单独确定阿里云是否对实例限速。空闲时低吞吐不会触发出站告警；没有补充任务时不会主动下载测速。单个客户端慢速、下载源拥堵、丢包或脚本自身限速也可能影响结果。收到提醒后，结合 `xs` 显示的当前 `tc` 上限、重传率、阿里云控制台带宽曲线与其他网络的实际传输测试判断。[阿里云轻量实例监控](https://help.aliyun.com/zh/simple-application-server/user-guide/view-instance-monitoring-information/)可查看带宽与流量；[阿里云资源限制说明](https://help.aliyun.com/zh/simple-application-server/product-overview/limits)指出套餐带宽为峰值上限，不是业务承诺值。
 
@@ -194,7 +194,7 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
-DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
+DOWNLOAD_BACKUP_URLS='https://mirrors.huaweicloud.com/debian/ls-lR.gz,https://mirrors.aliyun.com/debian/ls-lR.gz,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb'
 DOWNLOAD_CN_PREFLIGHT=true
 DOWNLOAD_CN_STRICT=false
 DOWNLOAD_RATE_LIMIT="3750000"
