@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.3.0"
+readonly SCRIPT_VERSION="2.3.1"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
@@ -152,7 +152,7 @@ load_config_from_file() {
         DOWNLOAD_CONGESTION_BACKOFF DOWNLOAD_CONGESTION_RATIO_PCT \
         DOWNLOAD_CONGESTION_SLOW_BATCHES DOWNLOAD_CONGESTION_COOLDOWN_SECONDS \
         DOWNLOAD_CN_PREFLIGHT DOWNLOAD_CN_STRICT
-    unset ALERT_ENABLED ALERT_LOW_MBPS ALERT_DURATION_SECONDS ALERT_COOLDOWN_SECONDS ALERT_WECOM_WEBHOOK
+    unset ALERT_ENABLED ALERT_LOW_MBPS ALERT_DURATION_SECONDS ALERT_COOLDOWN_SECONDS ALERT_WECOM_MODE ALERT_WECOM_WEBHOOK ALERT_WECOM_APP_FILE
     # shellcheck disable=SC1090
     . "$cfg_file"
     IFACE="${IFACE:-}"
@@ -206,7 +206,9 @@ load_config_from_file() {
     ALERT_LOW_MBPS="${ALERT_LOW_MBPS:-1}"
     ALERT_DURATION_SECONDS="${ALERT_DURATION_SECONDS:-60}"
     ALERT_COOLDOWN_SECONDS="${ALERT_COOLDOWN_SECONDS:-3600}"
+    ALERT_WECOM_MODE="${ALERT_WECOM_MODE:-webhook}"
     ALERT_WECOM_WEBHOOK="${ALERT_WECOM_WEBHOOK:-}"
+    ALERT_WECOM_APP_FILE="${ALERT_WECOM_APP_FILE:-$CONFIG_DIR/wecom-app.json}"
 }
 
 load_config() {
@@ -289,6 +291,7 @@ ALERT_LOW_MBPS=1
 ALERT_DURATION_SECONDS=60
 ALERT_COOLDOWN_SECONDS=3600
 # 企业微信群机器人 Webhook；留空时只在 xs 首页和服务日志记录
+ALERT_WECOM_MODE="webhook"
 ALERT_WECOM_WEBHOOK=""
 EOF
         log "已创建默认配置：$CONFIG_FILE"
@@ -660,6 +663,12 @@ validate_config() {
     fi
     if [ -n "$ALERT_WECOM_WEBHOOK" ] && ! [[ "$ALERT_WECOM_WEBHOOK" =~ ^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+$ ]]; then
         echo "配置错误：ALERT_WECOM_WEBHOOK 必须是企业微信机器人完整 HTTPS 地址" >&2; err=1
+    fi
+    if [[ "$ALERT_WECOM_MODE" != webhook && "$ALERT_WECOM_MODE" != app ]]; then
+        echo "配置错误：ALERT_WECOM_MODE 必须是 webhook 或 app" >&2; err=1
+    fi
+    if [ "$ALERT_WECOM_MODE" = app ] && { ! have python3 || [ ! -r "$ALERT_WECOM_APP_FILE" ]; }; then
+        echo "配置错误：自建应用模式需要 python3 和可读的 $ALERT_WECOM_APP_FILE" >&2; err=1
     fi
     if [[ "$RECOVERY_MODE" != gradual && "$RECOVERY_MODE" != reset ]]; then
         echo "配置错误：RECOVERY_MODE 必须是 gradual 或 reset" >&2; err=1
@@ -1188,8 +1197,89 @@ EOF
     mv "$tmp" "$STATE_FILE"
 }
 
+send_wecom_app_text() {
+    local message="$1"
+    python3 - "$ALERT_WECOM_APP_FILE" "$message" <<'PY'
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+path, message = sys.argv[1:3]
+
+def request_json(url, payload=None):
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=12) as response:
+        return json.load(response)
+
+try:
+    with open(path, encoding="utf-8") as f:
+        conf = json.load(f)
+    corp_id = str(conf["corp_id"]).strip()
+    secret = str(conf["secret"]).strip()
+    agent_id = int(conf["agent_id"])
+    to_user = str(conf.get("to_user") or "@all").strip()
+    base = str(conf.get("proxy_base") or "https://qyapi.weixin.qq.com").strip().rstrip("/")
+    if base.endswith("/cgi-bin"):
+        base = base[:-8]
+    if not base.startswith("https://") or not corp_id or not secret or not to_user:
+        raise ValueError("自建应用配置不完整")
+    cache_path = os.path.join(os.path.dirname(path), "wecom-token-cache.json")
+    cache_key = hashlib.sha256(f"{base}|{corp_id}|{agent_id}|{secret}".encode()).hexdigest()
+
+    def token(force=False):
+        if not force:
+            try:
+                with open(cache_path, encoding="utf-8") as f:
+                    cached = json.load(f)
+                if cached.get("cache_key") == cache_key and cached.get("expires_at", 0) > time.time() + 120:
+                    return cached["token"]
+            except (OSError, ValueError, KeyError):
+                pass
+        query = urllib.parse.urlencode({"corpid": corp_id, "corpsecret": secret})
+        data = request_json(f"{base}/cgi-bin/gettoken?{query}")
+        if data.get("errcode") != 0 or not data.get("access_token"):
+            raise RuntimeError(f"获取 access_token 失败（错误码 {data.get('errcode')}）")
+        cached = {"cache_key": cache_key, "token": data["access_token"],
+                  "expires_at": time.time() + max(60, int(data.get("expires_in") or 7200) - 200)}
+        tmp_path = cache_path + f".{os.getpid()}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cached, f)
+        os.replace(tmp_path, cache_path)
+        return cached["token"]
+
+    body = message.encode("utf-8")[:2048].decode("utf-8", "ignore")
+    payload = {"touser": to_user, "msgtype": "text", "agentid": agent_id,
+               "text": {"content": body}, "safe": 0, "enable_duplicate_check": 0}
+    for attempt in range(2):
+        access_token = token(force=bool(attempt))
+        query = urllib.parse.urlencode({"access_token": access_token})
+        result = request_json(f"{base}/cgi-bin/message/send?{query}", payload)
+        code = result.get("errcode")
+        if code in (40014, 42001, 41001) and attempt == 0:
+            continue
+        if code != 0:
+            raise RuntimeError(f"应用消息发送失败（错误码 {code}）")
+        if str(result.get("invaliduser") or "").strip("| "):
+            raise RuntimeError("接收成员无效或不在应用可见范围内")
+        break
+except Exception as exc:
+    print(f"企业微信自建应用通知失败：{exc if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 send_wecom_text() {
     local message="$1" escaped response
+    if [ "$ALERT_WECOM_MODE" = app ]; then
+        send_wecom_app_text "$message"
+        return
+    fi
     [ -n "$ALERT_WECOM_WEBHOOK" ] || return 1
     escaped="${message//\\/\\\\}"
     escaped="${escaped//\"/\\\"}"
@@ -1207,7 +1297,7 @@ record_bandwidth_alert() {
     ST_BW_LAST_ALERT_EPOCH="$now"
     ST_BW_LAST_ALERT_DETAIL="$detail"
     log "疑似${kind}链路异常：${detail}；需结合外部测速和阿里云监控确认"
-    if [ -n "$ALERT_WECOM_WEBHOOK" ] && [ $((now - ST_BW_LAST_SENT_EPOCH)) -ge "$ALERT_COOLDOWN_SECONDS" ]; then
+    if { [ "$ALERT_WECOM_MODE" = app ] || [ -n "$ALERT_WECOM_WEBHOOK" ]; } && [ $((now - ST_BW_LAST_SENT_EPOCH)) -ge "$ALERT_COOLDOWN_SECONDS" ]; then
         ST_BW_LAST_SENT_EPOCH="$now"
         message="[xiansu 疑似${kind}链路异常] $(hostname -s 2>/dev/null || printf '服务器')"$'\n'"${detail}"$'\n'"时间：$(format_full_time "$now") 北京时间"$'\n'"请结合外部测速、阿里云监控和当前 tc 上限确认。"
         (send_wecom_text "$message" || log "企业微信疑似限速提醒发送失败，请检查机器人配置及网络") &
@@ -1953,8 +2043,14 @@ show_dashboard() {
     printf '重传自保：%s%s%s（≥%s%%/%ss 应急 ≤%sM）| CAKE：%s%sms/%s%s\n' \
         "$retrans_color" "$retrans_label" "$reset" "$RETRANS_TRIGGER_PCT" "$RETRANS_TRIGGER_SECONDS" "$RETRANS_EMERGENCY_MBPS" "$cyan" "$CAKE_RTT_MS" "$CAKE_OVERHEAD" "$reset"
     if [ "$ALERT_ENABLED" = true ]; then
+        local alert_channel='未配置'
+        if [ "$ALERT_WECOM_MODE" = app ] && [ -r "$ALERT_WECOM_APP_FILE" ]; then
+            alert_channel='自建应用'
+        elif [ "$ALERT_WECOM_MODE" = webhook ] && [ -n "$ALERT_WECOM_WEBHOOK" ]; then
+            alert_channel='群机器人'
+        fi
         printf '疑似限速监控：%s已开启%s（< %s Mbps；出站 %s 秒 / 入站 3 批）| 企业微信：%s\n' \
-            "$green" "$reset" "$ALERT_LOW_MBPS" "$ALERT_DURATION_SECONDS" "$([ -n "$ALERT_WECOM_WEBHOOK" ] && printf '已配置' || printf '未配置')"
+            "$green" "$reset" "$ALERT_LOW_MBPS" "$ALERT_DURATION_SECONDS" "$alert_channel"
     else
         printf '疑似限速监控：%s已关闭%s\n' "$dim" "$reset"
     fi
@@ -2833,6 +2929,10 @@ configure_one() {
             [[ "$value" == interface || "$value" == port ]] || { echo "请输入 interface 或 port。"; return 1; }
             rhs="\"$value\""
             ;;
+        ALERT_WECOM_MODE)
+            [[ "$value" == webhook || "$value" == app ]] || { echo "请输入 webhook 或 app。"; return 1; }
+            rhs="\"$value\""
+            ;;
         DOWNLOAD_ENABLED)
             [[ "$value" == true || "$value" == false ]] || { echo "请输入 true 或 false。"; return 1; }
             ;;
@@ -2886,18 +2986,22 @@ alert_submenu() {
         menu_option 2 "低速阈值（当前：< $ALERT_LOW_MBPS Mbps）"
         menu_option 3 "持续时间（当前：$ALERT_DURATION_SECONDS 秒）"
         menu_option 4 "提醒冷却（当前：$ALERT_COOLDOWN_SECONDS 秒）"
-        menu_option 5 "配置企业微信群机器人（当前：$([ -n "$ALERT_WECOM_WEBHOOK" ] && printf '已配置' || printf '未配置')）"
-        menu_option 6 "发送企业微信测试消息"
+        menu_option 5 "通知方式（当前：$ALERT_WECOM_MODE；app 自建应用 / webhook 群机器人）"
+        menu_option 6 "配置群机器人 Webhook（当前：$([ -n "$ALERT_WECOM_WEBHOOK" ] && printf '已配置' || printf '未配置')）"
+        menu_option 7 "发送企业微信测试消息"
         menu_option 0 "返回配置菜单"
-        read -r -p "请选择 [0-6]: " choice
+        read -r -p "请选择 [0-7]: " choice
         case "$choice" in
             1) configure_one ALERT_ENABLED "启用疑似限速监控？true/false" || true; pause_menu ;;
             2) configure_one ALERT_LOW_MBPS "低速阈值 Mbps" || true; pause_menu ;;
             3) configure_one ALERT_DURATION_SECONDS "出站持续低速秒数" || true; pause_menu ;;
             4) configure_one ALERT_COOLDOWN_SECONDS "企业微信提醒最短间隔秒数" || true; pause_menu ;;
-            5) configure_wecom_webhook || true; pause_menu ;;
-            6)
-                if [ -z "$ALERT_WECOM_WEBHOOK" ]; then
+            5) configure_one ALERT_WECOM_MODE "通知方式（app 自建应用，webhook 群机器人）" || true; pause_menu ;;
+            6) configure_wecom_webhook || true; pause_menu ;;
+            7)
+                if [ "$ALERT_WECOM_MODE" = app ] && [ ! -r "$ALERT_WECOM_APP_FILE" ]; then
+                    echo "请先配置自建应用凭据文件：$ALERT_WECOM_APP_FILE"
+                elif [ "$ALERT_WECOM_MODE" = webhook ] && [ -z "$ALERT_WECOM_WEBHOOK" ]; then
                     echo "请先配置企业微信机器人 Webhook。"
                 elif send_wecom_text "[xiansu 测试提醒] $(hostname -s 2>/dev/null || printf '服务器') 企业微信通道正常"; then
                     echo "测试消息已发送。"
