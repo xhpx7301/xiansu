@@ -6,7 +6,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.1.0"
+readonly SCRIPT_VERSION="2.2.0"
 readonly CONFIG_DIR="/etc/adaptive-traffic"
 readonly CONFIG_FILE="$CONFIG_DIR/config.env"
 readonly STATE_FILE="$CONFIG_DIR/state.env"
@@ -14,6 +14,10 @@ readonly LOG_FILE="$CONFIG_DIR/adaptive-traffic.log"
 readonly PID_FILE="$CONFIG_DIR/adaptive-traffic.pid"
 readonly DOWNLOAD_PID_FILE="$CONFIG_DIR/download.pid"
 readonly DOWNLOAD_STATUS_FILE="$CONFIG_DIR/download.status"
+readonly WORKER_CTRL_FILE="$CONFIG_DIR/worker.ctrl"
+readonly GEO_CACHE_FILE="$CONFIG_DIR/geo_cache.tsv"
+readonly SOURCE_HEALTH_FILE="$CONFIG_DIR/source_health.tsv"
+readonly DEFAULT_DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
 readonly SERVICE_FILE="/etc/systemd/system/adaptive-traffic.service"
 readonly INSTALL_PATH="/usr/local/bin/adaptive-traffic.sh"
 readonly SHORTCUT_PATH="/usr/local/bin/xs"
@@ -31,6 +35,7 @@ COLOR_OUTPUT=0
 RUN_IFACE=''
 EFFECTIVE_QDISC=''
 ACTIVE_QDISC_LABEL='none'
+ACTIVE_CAKE_MODE=''
 IFB_INITIALIZED=0
 DOWNLOAD_WORKER_PID=''
 WORKER_REPORTED_BYTES=0
@@ -98,19 +103,61 @@ next_hour_epoch() {
     printf '%s' "$(((now / 3600 + 1) * 3600))"
 }
 
+beijing_minute_of_day_var() {
+    local now="$1"
+    printf -v "$2" '%d' "$((((now + 28800) % 86400) / 60))"
+}
+
+is_num() {
+    [[ "${1:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]
+}
+
+min_float_str() {
+    awk -v a="$1" -v b="$2" 'BEGIN { print (a < b) ? a : b }'
+}
+
+is_peak_now() {
+    local now="$1" cur_min win sh sm eh em smin emin
+    local -a windows
+    [ "$PEAK_ENABLED" = true ] || return 1
+    beijing_minute_of_day_var "$now" cur_min
+    IFS=',' read -ra windows <<< "$PEAK_WINDOW"
+    for win in "${windows[@]}"; do
+        sh="${win%%:*}"
+        sm="${win#*:}"; sm="${sm%%-*}"
+        eh="${win#*-}"; eh="${eh%%:*}"
+        em="${win##*:}"
+        smin=$((10#$sh * 60 + 10#$sm))
+        emin=$((10#$eh * 60 + 10#$em))
+        if [ "$smin" -lt "$emin" ]; then
+            [ "$cur_min" -ge "$smin" ] && [ "$cur_min" -lt "$emin" ] && return 0
+        else
+            { [ "$cur_min" -ge "$smin" ] || [ "$cur_min" -lt "$emin" ]; } && return 0
+        fi
+    done
+    return 1
+}
+
 load_config_from_file() {
     local cfg_file="$1"
     unset IFACE RATE_STAGES ACTIVE_RATE_MBPS RECOVERY_RATE_MBPS RECOVERY_SECONDS \
-        RECOVERY_MODE RECOVERY_DECAY_RATIO DIRECTION QDISC_TYPE \
+        RECOVERY_MODE RECOVERY_DECAY_RATIO DIRECTION QDISC_TYPE CAKE_RTT_MS CAKE_OVERHEAD \
+        PEAK_ENABLED PEAK_WINDOW PEAK_RATE_STAGES PEAK_DOWNLOAD_MODE \
+        RETRANS_ENABLED RETRANS_WINDOW_SECONDS RETRANS_MIN_RATE_MBPS RETRANS_MIN_OUTSEGS \
+        RETRANS_TRIGGER_PCT RETRANS_TRIGGER_SECONDS RETRANS_CLEAR_PCT RETRANS_EMERGENCY_MBPS \
         TRAFFIC_STATS_MODE PROXY_PORTS PROXY_PORT DOWNLOAD_ENABLED DOWNLOAD_RX_FRACTION \
-        MAX_DOWNLOAD_BYTES_PER_HOUR DOWNLOAD_URL DOWNLOAD_RATE_LIMIT DOWNLOAD_TIMEOUT_SECONDS
+        MAX_DOWNLOAD_BYTES_PER_HOUR DOWNLOAD_URL DOWNLOAD_BACKUP_URLS DOWNLOAD_RATE_LIMIT DOWNLOAD_TIMEOUT_SECONDS \
+        DOWNLOAD_JITTER_MIN_PCT DOWNLOAD_COOLDOWN_SECONDS DOWNLOAD_BUSY_AVOID \
+        DOWNLOAD_CONGESTION_BACKOFF DOWNLOAD_CONGESTION_RATIO_PCT \
+        DOWNLOAD_CONGESTION_SLOW_BATCHES DOWNLOAD_CONGESTION_COOLDOWN_SECONDS \
+        DOWNLOAD_CN_PREFLIGHT DOWNLOAD_CN_STRICT
     # shellcheck disable=SC1090
     . "$cfg_file"
     IFACE="${IFACE:-}"
-    RATE_STAGES="${RATE_STAGES:-160:15,100:15,60:25,30:0}"
+    RATE_STAGES="${RATE_STAGES:-160:15,120:15,80:25,60:0}"
     RECOVERY_RATE_MBPS="${RECOVERY_RATE_MBPS:-10}"
     if [ -z "${ACTIVE_RATE_MBPS:-}" ]; then
-        if [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v r="$RECOVERY_RATE_MBPS" 'BEGIN { exit !(r > 20) }'; then
+        if is_num "$RECOVERY_RATE_MBPS" && awk -v r="$RECOVERY_RATE_MBPS" 'BEGIN { exit !(r > 20) }'; then
             ACTIVE_RATE_MBPS="$RECOVERY_RATE_MBPS"
         else
             ACTIVE_RATE_MBPS=20
@@ -121,14 +168,38 @@ load_config_from_file() {
     RECOVERY_DECAY_RATIO="${RECOVERY_DECAY_RATIO:-1}"
     DIRECTION="${DIRECTION:-egress}"
     QDISC_TYPE="${QDISC_TYPE:-auto}"
+    CAKE_RTT_MS="${CAKE_RTT_MS:-50}"
+    CAKE_OVERHEAD="${CAKE_OVERHEAD:-ethernet}"
+    PEAK_ENABLED="${PEAK_ENABLED:-true}"
+    PEAK_WINDOW="${PEAK_WINDOW:-19:30-23:30}"
+    PEAK_RATE_STAGES="${PEAK_RATE_STAGES:-140:15,100:15,70:25,50:0}"
+    PEAK_DOWNLOAD_MODE="${PEAK_DOWNLOAD_MODE:-half}"
+    RETRANS_ENABLED="${RETRANS_ENABLED:-true}"
+    RETRANS_WINDOW_SECONDS="${RETRANS_WINDOW_SECONDS:-30}"
+    RETRANS_MIN_RATE_MBPS="${RETRANS_MIN_RATE_MBPS:-8}"
+    RETRANS_MIN_OUTSEGS="${RETRANS_MIN_OUTSEGS:-500}"
+    RETRANS_TRIGGER_PCT="${RETRANS_TRIGGER_PCT:-8}"
+    RETRANS_TRIGGER_SECONDS="${RETRANS_TRIGGER_SECONDS:-15}"
+    RETRANS_CLEAR_PCT="${RETRANS_CLEAR_PCT:-3}"
+    RETRANS_EMERGENCY_MBPS="${RETRANS_EMERGENCY_MBPS:-40}"
     TRAFFIC_STATS_MODE="${TRAFFIC_STATS_MODE:-interface}"
     PROXY_PORTS="${PROXY_PORTS:-${PROXY_PORT:-49912}}"
     DOWNLOAD_ENABLED="${DOWNLOAD_ENABLED:-true}"
     DOWNLOAD_RX_FRACTION="${DOWNLOAD_RX_FRACTION:-2}"
     MAX_DOWNLOAD_BYTES_PER_HOUR="${MAX_DOWNLOAD_BYTES_PER_HOUR:-0}"
     DOWNLOAD_URL="${DOWNLOAD_URL:-}"
+    DOWNLOAD_BACKUP_URLS="${DOWNLOAD_BACKUP_URLS-$DEFAULT_DOWNLOAD_BACKUP_URLS}"
     DOWNLOAD_RATE_LIMIT="${DOWNLOAD_RATE_LIMIT-3750000}"
     DOWNLOAD_TIMEOUT_SECONDS="${DOWNLOAD_TIMEOUT_SECONDS:-1800}"
+    DOWNLOAD_JITTER_MIN_PCT="${DOWNLOAD_JITTER_MIN_PCT:-70}"
+    DOWNLOAD_COOLDOWN_SECONDS="${DOWNLOAD_COOLDOWN_SECONDS:-5}"
+    DOWNLOAD_BUSY_AVOID="${DOWNLOAD_BUSY_AVOID:-true}"
+    DOWNLOAD_CONGESTION_BACKOFF="${DOWNLOAD_CONGESTION_BACKOFF:-true}"
+    DOWNLOAD_CONGESTION_RATIO_PCT="${DOWNLOAD_CONGESTION_RATIO_PCT:-40}"
+    DOWNLOAD_CONGESTION_SLOW_BATCHES="${DOWNLOAD_CONGESTION_SLOW_BATCHES:-3}"
+    DOWNLOAD_CONGESTION_COOLDOWN_SECONDS="${DOWNLOAD_CONGESTION_COOLDOWN_SECONDS:-1800}"
+    DOWNLOAD_CN_PREFLIGHT="${DOWNLOAD_CN_PREFLIGHT:-true}"
+    DOWNLOAD_CN_STRICT="${DOWNLOAD_CN_STRICT:-false}"
 }
 
 load_config() {
@@ -137,8 +208,16 @@ load_config() {
         cat > "$CONFIG_FILE" <<'EOF'
 # 网卡留空时自动使用默认路由的网卡
 IFACE=""
-# 限速阶段：速率 Mbps，持续秒数；最后一个阶段 0 表示持续运行
-RATE_STAGES="160:15,100:15,60:25,30:0"
+# 平峰限速阶段（适配 200M 轻量）：速率 Mbps，持续秒数；最后一个阶段 0 表示持续运行
+RATE_STAGES="160:15,120:15,80:25,60:0"
+# 北京时间晚高峰策略：在高峰时段自动收紧限速阶段，平滑热切换不断流
+PEAK_ENABLED=true
+# 北京时间晚高峰时段（支持逗号分隔多段与跨零点，如 19:30-23:30 或 20:00-01:00）
+PEAK_WINDOW="19:30-23:30"
+# 晚高峰限速阶段
+PEAK_RATE_STAGES="140:15,100:15,70:25,50:0"
+# 晚高峰补流行为：normal 正常速率，half 速率减半，pause 暂停拉起新补流
+PEAK_DOWNLOAD_MODE="half"
 # 高负载降挡阈值 (Mbps)：吞吐率 >= 该值时累加活跃计时并逐步降挡
 ACTIVE_RATE_MBPS=20
 # 低负载恢复阈值 (Mbps)：吞吐率 < 该值时开始回血/恢复；介于两阈值之间冻结当前挡位
@@ -153,6 +232,18 @@ RECOVERY_SECONDS=25
 DIRECTION="egress"
 # 队列算法：auto 优先 CAKE，不支持时自动回退至 TBF + FQ/FQ-CoDel；也可指定 cake 或 tbf
 QDISC_TYPE="auto"
+# CAKE 队列目标 RTT（毫秒）与帧开销补偿（ethernet 或 none）
+CAKE_RTT_MS=50
+CAKE_OVERHEAD="ethernet"
+# TCP 重传率异常自保：30s 滑动重传率连续高企时主动降挡并锁定应急上限，回落后恢复
+RETRANS_ENABLED=true
+RETRANS_WINDOW_SECONDS=30
+RETRANS_MIN_RATE_MBPS=8
+RETRANS_MIN_OUTSEGS=500
+RETRANS_TRIGGER_PCT=8
+RETRANS_TRIGGER_SECONDS=15
+RETRANS_CLEAR_PCT=3
+RETRANS_EMERGENCY_MBPS=40
 # 是否按小时补充入站流量。默认开启；false 时只统计和限速
 DOWNLOAD_ENABLED=true
 # 统计模式：interface 整卡；port 只统计代理端口的 TCP/UDP 流量
@@ -163,12 +254,28 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 # 每小时下载上限（字节），0 表示不设上限；不设上限才能在高流量时完成 2 倍目标
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
-# 腾讯镜像中的公开 npm 包；可替换为你有权访问的腾讯对象/软件包 URL
+# 腾讯镜像中的公开 npm 包（主下载源）；可替换为你有权访问的腾讯对象/软件包 URL
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
+# 备用下载源列表（逗号分隔；默认内置微信官方大陆 CDN 安装包直链，主源异常或非大陆 IP 时自动轮询切换）
+DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
+# 大陆 IP 归属防污染预检（阿里 DoH 兜底解析 + 24h GeoIP 缓存，防止 DNS 污染跑海外 CDN）
+DOWNLOAD_CN_PREFLIGHT=true
+# GeoIP 查询接口全部不可达时是否严格拦截（false 表示仅拦截明确非 CN 的 IP，接口超时时信任阿里 DoH）
+DOWNLOAD_CN_STRICT=false
 # 下载请求的速率上限，curl 使用字节/秒；3750000 约等于 30 Mbps
 DOWNLOAD_RATE_LIMIT="3750000"
 # 每轮下载的总超时秒数（按整轮总耗时计算），防止异常 URL 长时间阻塞
 DOWNLOAD_TIMEOUT_SECONDS=1800
+# 补充下载速率随机抖动下限百分比（70-100，100 表示不抖动）与批间随机冷却秒数上限（0 表示不冷却）
+DOWNLOAD_JITTER_MIN_PCT=70
+DOWNLOAD_COOLDOWN_SECONDS=5
+# 业务出站高负载或重传自保期间自动避让/降速补流
+DOWNLOAD_BUSY_AVOID=true
+# 基于实际下载速率衰减的入站拥塞长退避：连续慢速批次达到阈值时中止本轮并进入冷却
+DOWNLOAD_CONGESTION_BACKOFF=true
+DOWNLOAD_CONGESTION_RATIO_PCT=40
+DOWNLOAD_CONGESTION_SLOW_BATCHES=3
+DOWNLOAD_CONGESTION_COOLDOWN_SECONDS=1800
 EOF
         log "已创建默认配置：$CONFIG_FILE"
     fi
@@ -197,6 +304,276 @@ valid_url() {
     [[ "$url" != *$'\n'* ]] || return 1
 }
 
+valid_backup_urls() {
+    local csv="$1" u
+    local -a items=()
+    [ -n "$csv" ] || return 0
+    IFS=',' read -ra items <<< "$csv"
+    for u in "${items[@]}"; do
+        [ -n "$u" ] || return 1
+        valid_url "$u" || return 1
+    done
+    return 0
+}
+
+extract_url_host_port() {
+    local _eh_url="$1" _eh_host_var="$2" _eh_port_var="$3" _eh_auth _eh_rest _eh_host _eh_port
+    _eh_rest="${_eh_url#https://}"
+    _eh_auth="${_eh_rest%%/*}"
+    _eh_auth="${_eh_auth%%\?*}"
+    if [[ "$_eh_auth" == \[*\]* ]]; then
+        _eh_host="${_eh_auth#\[}"
+        _eh_host="${_eh_host%%\]*}"
+        _eh_port="${_eh_auth#*\]}"
+        _eh_port="${_eh_port#:}"
+    elif [[ "$_eh_auth" == *:* ]]; then
+        _eh_host="${_eh_auth%%:*}"
+        _eh_port="${_eh_auth##*:}"
+    else
+        _eh_host="$_eh_auth"
+        _eh_port="443"
+    fi
+    is_uint "${_eh_port:-}" && [ "$_eh_port" -ge 1 ] && [ "$_eh_port" -le 65535 ] || _eh_port="443"
+    printf -v "$_eh_host_var" '%s' "$_eh_host"
+    printf -v "$_eh_port_var" '%s' "$_eh_port"
+}
+
+is_global_ipv4() {
+    local ip="$1" a b c d
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]}))
+    c=$((10#${BASH_REMATCH[3]})); d=$((10#${BASH_REMATCH[4]}))
+    [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ] || return 1
+    [ "$a" -eq 0 ] && return 1
+    [ "$a" -eq 10 ] && return 1
+    [ "$a" -eq 127 ] && return 1
+    [ "$a" -eq 169 ] && [ "$b" -eq 254 ] && return 1
+    [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 1
+    [ "$a" -eq 192 ] && [ "$b" -eq 168 ] && return 1
+    [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 1
+    [ "$a" -eq 192 ] && [ "$b" -eq 0 ] && [ "$c" -eq 0 ] && return 1
+    [ "$a" -eq 192 ] && [ "$b" -eq 0 ] && [ "$c" -eq 2 ] && return 1
+    [ "$a" -eq 198 ] && [ "$b" -ge 18 ] && [ "$b" -le 19 ] && return 1
+    [ "$a" -eq 198 ] && [ "$b" -eq 51 ] && [ "$c" -eq 100 ] && return 1
+    [ "$a" -eq 203 ] && [ "$b" -eq 0 ] && [ "$c" -eq 113 ] && return 1
+    [ "$a" -ge 224 ] && return 1
+    return 0
+}
+
+resolve_host_alidns_doh() {
+    local host="$1" ep resp ip seen=' ' out=''
+    for ep in "https://223.5.5.5/resolve?name=${host}&type=A" "https://dns.alidns.com/resolve?name=${host}&type=A"; do
+        resp="$(curl -fsSL --connect-timeout 4 --max-time 6 "$ep" 2>/dev/null || true)"
+        [ -n "$resp" ] || continue
+        while IFS= read -r ip; do
+            if is_global_ipv4 "$ip" && [[ "$seen" != *" $ip "* ]]; then
+                seen+="$ip "
+                out+="${out:+$'\n'}$ip"
+            fi
+        done < <(printf '%s' "$resp" | grep -oE '"data":"[0-9.]+"' | cut -d'"' -f4 || true)
+        [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+    done
+    return 1
+}
+
+lookup_ip_country() {
+    local _li_ip="$1" _li_out="$2" _li_now _li_cached='' _li_resp _li_cc='' _li_tmp
+    now_epoch_var _li_now
+    if [ -r "$GEO_CACHE_FILE" ]; then
+        _li_cached="$(awk -F'\t' -v ip="$_li_ip" -v now="$_li_now" '$1==ip && (now - $3) < 86400 {print $2; exit}' "$GEO_CACHE_FILE" 2>/dev/null || true)"
+        if [[ "$_li_cached" =~ ^[A-Z]{2}$ ]]; then
+            printf -v "$_li_out" '%s' "$_li_cached"
+            return 0
+        fi
+    fi
+
+    _li_resp="$(curl -fsSL --connect-timeout 4 --max-time 6 "https://ipwho.is/${_li_ip}" 2>/dev/null || true)"
+    if [[ "$_li_resp" == *'"success":true'* ]]; then
+        _li_cc="$(printf '%s' "$_li_resp" | grep -oE '"country_code":"[A-Z]{2}"' | head -n1 | cut -d'"' -f4 || true)"
+    fi
+    if ! [[ "$_li_cc" =~ ^[A-Z]{2}$ ]]; then
+        _li_resp="$(curl -fsSL --connect-timeout 4 --max-time 6 "https://ipinfo.io/${_li_ip}/country" 2>/dev/null | tr -d '[:space:]' || true)"
+        [[ "$_li_resp" =~ ^[A-Z]{2}$ ]] && _li_cc="$_li_resp"
+    fi
+    [[ "$_li_cc" =~ ^[A-Z]{2}$ ]] || return 1
+
+    mkdir -p "$CONFIG_DIR"
+    _li_tmp="$(mktemp "$CONFIG_DIR/geo.XXXXXX")"
+    {
+        if [ -r "$GEO_CACHE_FILE" ]; then
+            awk -F'\t' -v ip="$_li_ip" -v now="$_li_now" '$1 != ip && (now - $3) < 86400' "$GEO_CACHE_FILE" 2>/dev/null | tail -n 199 || true
+        fi
+        printf '%s\t%s\t%s\n' "$_li_ip" "$_li_cc" "$_li_now"
+    } > "$_li_tmp"
+    mv "$_li_tmp" "$GEO_CACHE_FILE"
+    printf -v "$_li_out" '%s' "$_li_cc"
+    return 0
+}
+
+preflight_url_cn() {
+    local _pf_url="$1" _pf_out="$2" _pf_host='' _pf_port='' _pf_ip='' _pf_cc='' _pf_seen=' ' _pf_non_cn=0 _pf_checked=0 _pf_first_doh=''
+    local -a _pf_sys_ips=() _pf_doh_ips=()
+    extract_url_host_port "$_pf_url" _pf_host _pf_port
+    [ -n "$_pf_host" ] || return 1
+
+    if is_global_ipv4 "$_pf_host"; then
+        if lookup_ip_country "$_pf_host" _pf_cc; then
+            [ "$_pf_cc" = CN ] || return 1
+            printf -v "$_pf_out" '%s' "$_pf_host"
+            return 0
+        fi
+        [ "$DOWNLOAD_CN_STRICT" != true ] && { printf -v "$_pf_out" '%s' "$_pf_host"; return 0; }
+        return 1
+    fi
+
+    if have getent; then
+        while IFS= read -r _pf_ip; do
+            if is_global_ipv4 "$_pf_ip" && [[ "$_pf_seen" != *" $_pf_ip "* ]]; then
+                _pf_seen+="$_pf_ip "
+                _pf_sys_ips+=("$_pf_ip")
+            fi
+        done < <(getent ahostsv4 "$_pf_host" 2>/dev/null | awk '{print $1}' || true)
+    fi
+
+    for _pf_ip in "${_pf_sys_ips[@]}"; do
+        [ "$_pf_checked" -lt 3 ] || break
+        _pf_checked=$((_pf_checked + 1))
+        if lookup_ip_country "$_pf_ip" _pf_cc; then
+            if [ "$_pf_cc" = CN ]; then
+                printf -v "$_pf_out" '%s' "$_pf_ip"
+                return 0
+            fi
+            _pf_non_cn=1
+        fi
+    done
+
+    # 若系统 DNS 未返回确认的中国大陆 IP（可能为 Fake-IP / 海外解析 / DNS 污染），改用阿里 DoH 校验
+    while IFS= read -r _pf_ip; do
+        [ -n "$_pf_ip" ] || continue
+        [ -n "$_pf_first_doh" ] || _pf_first_doh="$_pf_ip"
+        _pf_doh_ips+=("$_pf_ip")
+    done < <(resolve_host_alidns_doh "$_pf_host" || true)
+
+    _pf_checked=0
+    for _pf_ip in "${_pf_doh_ips[@]}"; do
+        [ "$_pf_checked" -lt 4 ] || break
+        _pf_checked=$((_pf_checked + 1))
+        if lookup_ip_country "$_pf_ip" _pf_cc; then
+            if [ "$_pf_cc" = CN ]; then
+                printf -v "$_pf_out" '%s' "$_pf_ip"
+                return 0
+            fi
+            _pf_non_cn=1
+        fi
+    done
+
+    if [ "$_pf_non_cn" -eq 0 ] && [ "$DOWNLOAD_CN_STRICT" != true ]; then
+        if [ -n "$_pf_first_doh" ]; then
+            log "GeoIP 查询暂不可达，采用阿里 DoH 解析 IP：$_pf_host -> $_pf_first_doh"
+            printf -v "$_pf_out" '%s' "$_pf_first_doh"
+            return 0
+        elif [ "${#_pf_sys_ips[@]}" -gt 0 ]; then
+            log "GeoIP 查询暂不可达，沿用系统解析 IP：$_pf_host -> ${_pf_sys_ips[0]}"
+            printf -v "$_pf_out" '%s' "${_pf_sys_ips[0]}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+source_in_cooldown() {
+    local url="$1" now="$2" until
+    [ -r "$SOURCE_HEALTH_FILE" ] || return 1
+    until="$(awk -F'\t' -v u="$url" '$1==u {print $2; exit}' "$SOURCE_HEALTH_FILE" 2>/dev/null || true)"
+    is_uint "${until:-}" && [ "$until" -gt "$now" ]
+}
+
+mark_source_cooldown() {
+    local url="$1" until="$2" reason="$3" now tmp
+    now_epoch_var now
+    mkdir -p "$CONFIG_DIR"
+    tmp="$(mktemp "$CONFIG_DIR/srchealth.XXXXXX")"
+    {
+        if [ -r "$SOURCE_HEALTH_FILE" ]; then
+            awk -F'\t' -v u="$url" -v now="$now" '$1 != u && $2 > now' "$SOURCE_HEALTH_FILE" 2>/dev/null || true
+        fi
+        printf '%s\t%s\t%s\n' "$url" "$until" "$reason"
+    } > "$tmp"
+    mv "$tmp" "$SOURCE_HEALTH_FILE"
+}
+
+clear_source_cooldown() {
+    local url="$1" now tmp
+    [ -r "$SOURCE_HEALTH_FILE" ] || return 0
+    now_epoch_var now
+    tmp="$(mktemp "$CONFIG_DIR/srchealth.XXXXXX")"
+    awk -F'\t' -v u="$url" -v now="$now" '$1 != u && $2 > now' "$SOURCE_HEALTH_FILE" 2>/dev/null > "$tmp" || true
+    mv "$tmp" "$SOURCE_HEALTH_FILE"
+}
+
+build_candidate_urls() {
+    local seen='|' u
+    local -a backups=()
+    if [ -n "${DOWNLOAD_URL:-}" ]; then
+        seen+="$DOWNLOAD_URL|"
+        printf '%s\n' "$DOWNLOAD_URL"
+    fi
+    if [ -n "${DOWNLOAD_BACKUP_URLS:-}" ]; then
+        IFS=',' read -ra backups <<< "$DOWNLOAD_BACKUP_URLS"
+        for u in "${backups[@]}"; do
+            if [ -n "$u" ] && [[ "$seen" != *"|$u|"* ]]; then
+                seen+="$u|"
+                printf '%s\n' "$u"
+            fi
+        done
+    fi
+}
+
+valid_rate_stages_str() {
+    local label="$1" stages_str="$2" stage rate seconds
+    local -a stages=()
+    IFS=',' read -ra stages <<< "$stages_str"
+    if [ "${#stages[@]}" -eq 0 ]; then
+        echo "配置错误：${label} 不能为空" >&2
+        return 1
+    fi
+    for stage in "${stages[@]}"; do
+        if [[ "$stage" != *:* ]]; then
+            echo "配置错误：${label} 格式错误：$stage" >&2
+            return 1
+        fi
+        rate="${stage%%:*}"; seconds="${stage#*:}"
+        if ! is_num "$rate" || ! awk -v x="$rate" 'BEGIN { exit !(x > 0) }'; then
+            echo "配置错误：${label} 速率必须大于 0：$stage" >&2
+            return 1
+        fi
+        if ! is_uint "$seconds"; then
+            echo "配置错误：${label} 持续时间必须是整数：$stage" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+valid_peak_window() {
+    local win_str="$1" win sh sm eh em smin emin
+    local -a windows=()
+    [ -n "$win_str" ] || return 1
+    IFS=',' read -ra windows <<< "$win_str"
+    [ "${#windows[@]}" -gt 0 ] || return 1
+    for win in "${windows[@]}"; do
+        [[ "$win" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || return 1
+        sh="${win%%:*}"
+        sm="${win#*:}"; sm="${sm%%-*}"
+        eh="${win#*-}"; eh="${eh%%:*}"
+        em="${win##*:}"
+        smin=$((10#$sh * 60 + 10#$sm))
+        emin=$((10#$eh * 60 + 10#$em))
+        [ "$smin" -ne "$emin" ] || return 1
+    done
+    return 0
+}
+
 validate_config() {
     local err=0
     if [[ "$DIRECTION" != egress && "$DIRECTION" != both ]]; then
@@ -204,6 +581,44 @@ validate_config() {
     fi
     if [[ "$QDISC_TYPE" != auto && "$QDISC_TYPE" != cake && "$QDISC_TYPE" != tbf ]]; then
         echo "配置错误：QDISC_TYPE 必须是 auto、cake 或 tbf" >&2; err=1
+    fi
+    if ! is_uint "$CAKE_RTT_MS" || [ "$CAKE_RTT_MS" -lt 1 ] || [ "$CAKE_RTT_MS" -gt 1000 ]; then
+        echo "配置错误：CAKE_RTT_MS 必须是 1 到 1000 的整数" >&2; err=1
+    fi
+    if [[ "$CAKE_OVERHEAD" != ethernet && "$CAKE_OVERHEAD" != none ]]; then
+        echo "配置错误：CAKE_OVERHEAD 必须是 ethernet 或 none" >&2; err=1
+    fi
+    if [[ "$PEAK_ENABLED" != true && "$PEAK_ENABLED" != false ]]; then
+        echo "配置错误：PEAK_ENABLED 必须是 true 或 false" >&2; err=1
+    fi
+    if ! valid_peak_window "$PEAK_WINDOW"; then
+        echo "配置错误：PEAK_WINDOW 须为 HH:MM-HH:MM（支持逗号分隔，且起止时间不能相同）" >&2; err=1
+    fi
+    if [[ "$PEAK_DOWNLOAD_MODE" != normal && "$PEAK_DOWNLOAD_MODE" != half && "$PEAK_DOWNLOAD_MODE" != pause ]]; then
+        echo "配置错误：PEAK_DOWNLOAD_MODE 必须是 normal、half 或 pause" >&2; err=1
+    fi
+    if [[ "$RETRANS_ENABLED" != true && "$RETRANS_ENABLED" != false ]]; then
+        echo "配置错误：RETRANS_ENABLED 必须是 true 或 false" >&2; err=1
+    fi
+    if ! is_uint "$RETRANS_WINDOW_SECONDS" || [ "$RETRANS_WINDOW_SECONDS" -lt 10 ] || [ "$RETRANS_WINDOW_SECONDS" -gt 120 ]; then
+        echo "配置错误：RETRANS_WINDOW_SECONDS 必须是 10 到 120 的整数" >&2; err=1
+    fi
+    if ! is_num "$RETRANS_MIN_RATE_MBPS"; then
+        echo "配置错误：RETRANS_MIN_RATE_MBPS 必须是非负数字" >&2; err=1
+    fi
+    if ! is_uint "$RETRANS_MIN_OUTSEGS" || [ "$RETRANS_MIN_OUTSEGS" -lt 1 ]; then
+        echo "配置错误：RETRANS_MIN_OUTSEGS 必须是正整数" >&2; err=1
+    fi
+    if ! is_num "$RETRANS_TRIGGER_PCT" || ! is_num "$RETRANS_CLEAR_PCT"; then
+        echo "配置错误：RETRANS_TRIGGER_PCT 和 RETRANS_CLEAR_PCT 必须是非负数字" >&2; err=1
+    elif ! awk -v t="$RETRANS_TRIGGER_PCT" -v c="$RETRANS_CLEAR_PCT" 'BEGIN { exit !(t > c && t <= 100) }'; then
+        echo "配置错误：RETRANS_TRIGGER_PCT 必须大于 RETRANS_CLEAR_PCT 且不超过 100" >&2; err=1
+    fi
+    if ! is_uint "$RETRANS_TRIGGER_SECONDS" || [ "$RETRANS_TRIGGER_SECONDS" -lt 1 ]; then
+        echo "配置错误：RETRANS_TRIGGER_SECONDS 必须是正整数" >&2; err=1
+    fi
+    if ! is_num "$RETRANS_EMERGENCY_MBPS"; then
+        echo "配置错误：RETRANS_EMERGENCY_MBPS 必须是非负数字（0 表示不额外压低速率）" >&2; err=1
     fi
     if [[ "$TRAFFIC_STATS_MODE" != interface && "$TRAFFIC_STATS_MODE" != port ]]; then
         echo "配置错误：TRAFFIC_STATS_MODE 必须是 interface 或 port" >&2; err=1
@@ -223,18 +638,18 @@ validate_config() {
     if ! is_uint "$RECOVERY_SECONDS" || [ "$RECOVERY_SECONDS" -le 0 ]; then
         echo "配置错误：RECOVERY_SECONDS 必须是大于 0 的整数" >&2; err=1
     fi
-    if ! [[ "$ACTIVE_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    if ! is_num "$ACTIVE_RATE_MBPS"; then
         echo "配置错误：ACTIVE_RATE_MBPS 必须是非负数字" >&2; err=1
     fi
-    if ! [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    if ! is_num "$RECOVERY_RATE_MBPS"; then
         echo "配置错误：RECOVERY_RATE_MBPS 必须是非负数字" >&2; err=1
     fi
-    if [[ "$ACTIVE_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "$RECOVERY_RATE_MBPS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    if is_num "$ACTIVE_RATE_MBPS" && is_num "$RECOVERY_RATE_MBPS"; then
         if ! awk -v a="$ACTIVE_RATE_MBPS" -v r="$RECOVERY_RATE_MBPS" 'BEGIN { exit !(a >= r) }'; then
             echo "配置错误：ACTIVE_RATE_MBPS ($ACTIVE_RATE_MBPS) 必须大于或等于 RECOVERY_RATE_MBPS ($RECOVERY_RATE_MBPS)" >&2; err=1
         fi
     fi
-    if ! [[ "$RECOVERY_DECAY_RATIO" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v x="$RECOVERY_DECAY_RATIO" 'BEGIN { exit !(x > 0 && x <= 10) }'; then
+    if ! is_num "$RECOVERY_DECAY_RATIO" || ! awk -v x="$RECOVERY_DECAY_RATIO" 'BEGIN { exit !(x > 0 && x <= 10) }'; then
         echo "配置错误：RECOVERY_DECAY_RATIO 必须在 (0, 10] 之间" >&2; err=1
     fi
     if ! is_uint "$MAX_DOWNLOAD_BYTES_PER_HOUR"; then
@@ -246,7 +661,37 @@ validate_config() {
     if [ -n "$DOWNLOAD_RATE_LIMIT" ] && ! is_uint "$DOWNLOAD_RATE_LIMIT"; then
         echo "配置错误：DOWNLOAD_RATE_LIMIT 必须是非负整数或留空" >&2; err=1
     fi
-    if ! [[ "$DOWNLOAD_RX_FRACTION" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v x="$DOWNLOAD_RX_FRACTION" 'BEGIN { exit !(x >= 0 && x <= 10) }'; then
+    if ! is_uint "$DOWNLOAD_JITTER_MIN_PCT" || [ "$DOWNLOAD_JITTER_MIN_PCT" -lt 20 ] || [ "$DOWNLOAD_JITTER_MIN_PCT" -gt 100 ]; then
+        echo "配置错误：DOWNLOAD_JITTER_MIN_PCT 必须是 20 到 100 的整数" >&2; err=1
+    fi
+    if ! is_uint "$DOWNLOAD_COOLDOWN_SECONDS" || [ "$DOWNLOAD_COOLDOWN_SECONDS" -gt 300 ]; then
+        echo "配置错误：DOWNLOAD_COOLDOWN_SECONDS 必须是 0 到 300 的整数" >&2; err=1
+    fi
+    if [[ "$DOWNLOAD_BUSY_AVOID" != true && "$DOWNLOAD_BUSY_AVOID" != false ]]; then
+        echo "配置错误：DOWNLOAD_BUSY_AVOID 必须是 true 或 false" >&2; err=1
+    fi
+    if [[ "$DOWNLOAD_CONGESTION_BACKOFF" != true && "$DOWNLOAD_CONGESTION_BACKOFF" != false ]]; then
+        echo "配置错误：DOWNLOAD_CONGESTION_BACKOFF 必须是 true 或 false" >&2; err=1
+    fi
+    if [[ "$DOWNLOAD_CN_PREFLIGHT" != true && "$DOWNLOAD_CN_PREFLIGHT" != false ]]; then
+        echo "配置错误：DOWNLOAD_CN_PREFLIGHT 必须是 true 或 false" >&2; err=1
+    fi
+    if [[ "$DOWNLOAD_CN_STRICT" != true && "$DOWNLOAD_CN_STRICT" != false ]]; then
+        echo "配置错误：DOWNLOAD_CN_STRICT 必须是 true 或 false" >&2; err=1
+    fi
+    if ! valid_backup_urls "$DOWNLOAD_BACKUP_URLS"; then
+        echo "配置错误：DOWNLOAD_BACKUP_URLS 必须是逗号分隔的有效 https:// URL（或留空）" >&2; err=1
+    fi
+    if ! is_uint "$DOWNLOAD_CONGESTION_RATIO_PCT" || [ "$DOWNLOAD_CONGESTION_RATIO_PCT" -lt 10 ] || [ "$DOWNLOAD_CONGESTION_RATIO_PCT" -gt 90 ]; then
+        echo "配置错误：DOWNLOAD_CONGESTION_RATIO_PCT 必须是 10 到 90 的整数" >&2; err=1
+    fi
+    if ! is_uint "$DOWNLOAD_CONGESTION_SLOW_BATCHES" || [ "$DOWNLOAD_CONGESTION_SLOW_BATCHES" -lt 1 ] || [ "$DOWNLOAD_CONGESTION_SLOW_BATCHES" -gt 20 ]; then
+        echo "配置错误：DOWNLOAD_CONGESTION_SLOW_BATCHES 必须是 1 到 20 的整数" >&2; err=1
+    fi
+    if ! is_uint "$DOWNLOAD_CONGESTION_COOLDOWN_SECONDS" || [ "$DOWNLOAD_CONGESTION_COOLDOWN_SECONDS" -gt 7200 ]; then
+        echo "配置错误：DOWNLOAD_CONGESTION_COOLDOWN_SECONDS 必须是 0 到 7200 的整数" >&2; err=1
+    fi
+    if ! is_num "$DOWNLOAD_RX_FRACTION" || ! awk -v x="$DOWNLOAD_RX_FRACTION" 'BEGIN { exit !(x >= 0 && x <= 10) }'; then
         echo "配置错误：DOWNLOAD_RX_FRACTION 必须在 0 到 10 之间" >&2; err=1
     fi
     if [ "$DOWNLOAD_ENABLED" = true ]; then
@@ -254,25 +699,8 @@ validate_config() {
             echo "配置错误：DOWNLOAD_URL 必须是有效的 https:// URL（不含空白或引号）" >&2; err=1
         fi
     fi
-    local stage rate seconds
-    local -a stages=()
-    IFS=',' read -ra stages <<< "$RATE_STAGES"
-    if [ "${#stages[@]}" -eq 0 ]; then
-        echo "配置错误：RATE_STAGES 不能为空" >&2; err=1
-    else
-        for stage in "${stages[@]}"; do
-            if [[ "$stage" != *:* ]]; then
-                echo "配置错误：限速阶段格式错误：$stage" >&2; err=1; continue
-            fi
-            rate="${stage%%:*}"; seconds="${stage#*:}"
-            if ! [[ "$rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v x="$rate" 'BEGIN { exit !(x > 0) }'; then
-                echo "配置错误：限速速率必须大于 0：$stage" >&2; err=1
-            fi
-            if ! is_uint "$seconds"; then
-                echo "配置错误：限速阶段持续时间必须是整数：$stage" >&2; err=1
-            fi
-        done
-    fi
+    valid_rate_stages_str "RATE_STAGES" "$RATE_STAGES" || err=1
+    valid_rate_stages_str "PEAK_RATE_STAGES" "$PEAK_RATE_STAGES" || err=1
     return "$err"
 }
 
@@ -301,6 +729,32 @@ read_counters_vars() {
     done < /proc/net/dev
     printf -v "$2" '0'
     printf -v "$3" '0'
+}
+
+read_tcp_snmp_vars() {
+    local line seen_header=0 i out_idx=-1 ret_idx=-1
+    local -a headers values
+    [ -r /proc/net/snmp ] || return 1
+    while IFS= read -r line; do
+        if [[ "$line" == Tcp:* ]]; then
+            if [ "$seen_header" -eq 0 ]; then
+                IFS=$' \t' read -ra headers <<< "$line"
+                for i in "${!headers[@]}"; do
+                    [ "${headers[$i]}" = OutSegs ] && out_idx="$i"
+                    [ "${headers[$i]}" = RetransSegs ] && ret_idx="$i"
+                done
+                seen_header=1
+            else
+                [ "$out_idx" -ge 0 ] && [ "$ret_idx" -ge 0 ] || return 1
+                IFS=$' \t' read -ra values <<< "$line"
+                is_uint "${values[$out_idx]:-}" && is_uint "${values[$ret_idx]:-}" || return 1
+                printf -v "$1" '%s' "${values[$out_idx]}"
+                printf -v "$2" '%s' "${values[$ret_idx]}"
+                return 0
+            fi
+        fi
+    done < /proc/net/snmp
+    return 1
 }
 
 port_list_label() {
@@ -397,7 +851,23 @@ setup_ifb_ingress() {
 
 apply_qdisc_on_dev() {
     local dev="$1" tc_rate="$2" burst="$3" preferred_leaf=''
+    local -a cake_args
     if [ "$EFFECTIVE_QDISC" = cake ]; then
+        if [ "$ACTIVE_CAKE_MODE" != basic ]; then
+            cake_args=(besteffort triple-isolate nonat nowash no-ack-filter split-gso rtt "${CAKE_RTT_MS}ms")
+            [ "$CAKE_OVERHEAD" = ethernet ] && cake_args+=(ethernet)
+            if tc qdisc change dev "$dev" root handle 1: cake bandwidth "$tc_rate" "${cake_args[@]}" 2>/dev/null; then
+                ACTIVE_CAKE_MODE="full"
+                ACTIVE_QDISC_LABEL="cake"
+                return 0
+            fi
+            if tc qdisc replace dev "$dev" root handle 1: cake bandwidth "$tc_rate" "${cake_args[@]}" 2>/dev/null; then
+                ACTIVE_CAKE_MODE="full"
+                ACTIVE_QDISC_LABEL="cake"
+                return 0
+            fi
+            [ "$ACTIVE_CAKE_MODE" = full ] && return 1 || ACTIVE_CAKE_MODE="basic"
+        fi
         if tc qdisc change dev "$dev" root handle 1: cake bandwidth "$tc_rate" besteffort 2>/dev/null; then
             ACTIVE_QDISC_LABEL="cake"
             return 0
@@ -428,6 +898,16 @@ apply_qdisc_on_dev() {
         ACTIVE_QDISC_LABEL="tbf+fq"
     else
         ACTIVE_QDISC_LABEL="tbf"
+    fi
+}
+
+qdisc_present_on_dev() {
+    local dev="$1" out
+    out="$(tc qdisc show dev "$dev" root 2>/dev/null || true)"
+    if [ "$EFFECTIVE_QDISC" = cake ]; then
+        [[ "$out" == *"qdisc cake"* ]]
+    else
+        [[ "$out" == *"qdisc tbf"* ]]
     fi
 }
 
@@ -469,9 +949,9 @@ cleanup_tc() {
 }
 
 stage_rate() {
-    local elapsed="$1" stage rate seconds total=0
+    local elapsed="$1" stages_str="${2:-$RATE_STAGES}" stage rate seconds total=0
     local -a stages
-    IFS=',' read -ra stages <<< "$RATE_STAGES"
+    IFS=',' read -ra stages <<< "$stages_str"
     for stage in "${stages[@]}"; do
         rate="${stage%%:*}"; seconds="${stage#*:}"
         if [ "$seconds" -eq 0 ] || [ "$elapsed" -lt $((total + seconds)) ]; then
@@ -484,9 +964,9 @@ stage_rate() {
 }
 
 finite_stage_seconds() {
-    local stage seconds total=0
+    local stages_str="${1:-$RATE_STAGES}" stage seconds total=0
     local -a stages
-    IFS=',' read -ra stages <<< "$RATE_STAGES"
+    IFS=',' read -ra stages <<< "$stages_str"
     for stage in "${stages[@]}"; do
         seconds="${stage#*:}"
         if [ "$seconds" -eq 0 ]; then
@@ -497,12 +977,34 @@ finite_stage_seconds() {
     printf '%s' "$total"
 }
 
+advance_one_stage_elapsed_cs() {
+    local elapsed="$1" stages_str="${2:-$RATE_STAGES}" stage seconds total=0
+    local -a stages
+    IFS=',' read -ra stages <<< "$stages_str"
+    for stage in "${stages[@]}"; do
+        seconds="${stage#*:}"
+        if [ "$seconds" -eq 0 ]; then
+            printf '%s' "$((elapsed * 100))"
+            return
+        fi
+        total=$((total + seconds))
+        if [ "$elapsed" -lt "$total" ]; then
+            printf '%s' "$((total * 100))"
+            return
+        fi
+    done
+    printf '%s' "$((elapsed * 100))"
+}
+
 state_init_defaults() {
     ST_STATS_SCHEMA=0
     ST_STATS_IDENTITY=''
     ST_CURRENT_RATE='none'
     ST_ACTIVE_QDISC='none'
+    ST_ACTIVE_PROFILE='offpeak'
     ST_ACTIVE_SECONDS=0
+    ST_RETRANS_PCT='0.0'
+    ST_RETRANS_ALERT=0
     ST_LAST_STATS_RX=0
     ST_LAST_STATS_TX=0
     ST_HOUR=0
@@ -524,6 +1026,7 @@ state_init_defaults() {
     ST_DOWNLOAD_LAST_CHECK_HOUR=''
     ST_DOWNLOAD_TOTAL_BYTES=0
     ST_DOWNLOAD_NEXT_CHECK_EPOCH=0
+    ST_DOWNLOAD_COOLDOWN_UNTIL=0
     # 兼容 v1.6.x 旧状态字段，用于无缝迁移
     ST_LEGACY_HOUR_START_RX=0
     ST_LEGACY_HOUR_START_TX=0
@@ -541,7 +1044,10 @@ state_load_all() {
             STATS_IDENTITY) ST_STATS_IDENTITY="$v" ;;
             CURRENT_RATE) ST_CURRENT_RATE="$v" ;;
             ACTIVE_QDISC) ST_ACTIVE_QDISC="$v" ;;
+            ACTIVE_PROFILE) ST_ACTIVE_PROFILE="$v" ;;
             ACTIVE_SECONDS) ST_ACTIVE_SECONDS="$v" ;;
+            RETRANS_PCT) ST_RETRANS_PCT="$v" ;;
+            RETRANS_ALERT) ST_RETRANS_ALERT="$v" ;;
             LAST_STATS_RX) ST_LAST_STATS_RX="$v" ;;
             LAST_STATS_TX) ST_LAST_STATS_TX="$v" ;;
             HOUR) ST_HOUR="$v" ;;
@@ -563,6 +1069,7 @@ state_load_all() {
             DOWNLOAD_LAST_CHECK_HOUR) ST_DOWNLOAD_LAST_CHECK_HOUR="$v" ;;
             DOWNLOAD_TOTAL_BYTES) ST_DOWNLOAD_TOTAL_BYTES="$v" ;;
             DOWNLOAD_NEXT_CHECK_EPOCH) ST_DOWNLOAD_NEXT_CHECK_EPOCH="$v" ;;
+            DOWNLOAD_COOLDOWN_UNTIL) ST_DOWNLOAD_COOLDOWN_UNTIL="$v" ;;
             HOUR_START_RX) ST_LEGACY_HOUR_START_RX="$v" ;;
             HOUR_START_TX) ST_LEGACY_HOUR_START_TX="$v" ;;
             MONTH_START_RX) ST_LEGACY_MONTH_START_RX="$v" ;;
@@ -572,6 +1079,9 @@ state_load_all() {
 
     is_uint "$ST_STATS_SCHEMA" || ST_STATS_SCHEMA=0
     is_uint "$ST_ACTIVE_SECONDS" || ST_ACTIVE_SECONDS=0
+    is_uint "$ST_RETRANS_ALERT" || ST_RETRANS_ALERT=0
+    [[ "$ST_ACTIVE_PROFILE" == peak || "$ST_ACTIVE_PROFILE" == offpeak ]] || ST_ACTIVE_PROFILE='offpeak'
+    is_num "$ST_RETRANS_PCT" || ST_RETRANS_PCT='0.0'
     is_uint "$ST_LAST_STATS_RX" || ST_LAST_STATS_RX=0
     is_uint "$ST_LAST_STATS_TX" || ST_LAST_STATS_TX=0
     is_uint "$ST_HOUR_START_EPOCH" || ST_HOUR_START_EPOCH=0
@@ -589,6 +1099,7 @@ state_load_all() {
     is_uint "$ST_DOWNLOAD_LAST_FINISHED_EPOCH" || ST_DOWNLOAD_LAST_FINISHED_EPOCH=0
     is_uint "$ST_DOWNLOAD_TOTAL_BYTES" || ST_DOWNLOAD_TOTAL_BYTES=0
     is_uint "$ST_DOWNLOAD_NEXT_CHECK_EPOCH" || ST_DOWNLOAD_NEXT_CHECK_EPOCH=0
+    is_uint "$ST_DOWNLOAD_COOLDOWN_UNTIL" || ST_DOWNLOAD_COOLDOWN_UNTIL=0
     is_uint "$ST_LEGACY_HOUR_START_RX" || ST_LEGACY_HOUR_START_RX=0
     is_uint "$ST_LEGACY_HOUR_START_TX" || ST_LEGACY_HOUR_START_TX=0
     is_uint "$ST_LEGACY_MONTH_START_RX" || ST_LEGACY_MONTH_START_RX=0
@@ -604,7 +1115,10 @@ STATS_SCHEMA=2
 STATS_IDENTITY=$ST_STATS_IDENTITY
 CURRENT_RATE=$ST_CURRENT_RATE
 ACTIVE_QDISC=$ST_ACTIVE_QDISC
+ACTIVE_PROFILE=$ST_ACTIVE_PROFILE
 ACTIVE_SECONDS=$ST_ACTIVE_SECONDS
+RETRANS_PCT=$ST_RETRANS_PCT
+RETRANS_ALERT=$ST_RETRANS_ALERT
 LAST_STATS_RX=$ST_LAST_STATS_RX
 LAST_STATS_TX=$ST_LAST_STATS_TX
 HOUR=$ST_HOUR
@@ -626,6 +1140,7 @@ DOWNLOAD_LAST_FINISHED_EPOCH=$ST_DOWNLOAD_LAST_FINISHED_EPOCH
 DOWNLOAD_LAST_CHECK_HOUR=$ST_DOWNLOAD_LAST_CHECK_HOUR
 DOWNLOAD_TOTAL_BYTES=$ST_DOWNLOAD_TOTAL_BYTES
 DOWNLOAD_NEXT_CHECK_EPOCH=$ST_DOWNLOAD_NEXT_CHECK_EPOCH
+DOWNLOAD_COOLDOWN_UNTIL=$ST_DOWNLOAD_COOLDOWN_UNTIL
 EOF
     mv "$tmp" "$STATE_FILE"
 }
@@ -642,9 +1157,9 @@ format_bytes() {
 }
 
 format_rate_stages() {
-    local stage rate seconds index=1 output='' duration
+    local stages_str="${1:-$RATE_STAGES}" stage rate seconds index=1 output='' duration
     local -a stages
-    IFS=',' read -ra stages <<< "$RATE_STAGES"
+    IFS=',' read -ra stages <<< "$stages_str"
     for stage in "${stages[@]}"; do
         rate="${stage%%:*}"
         seconds="${stage#*:}"
@@ -697,7 +1212,7 @@ calc_deficit_bytes() {
 }
 
 write_worker_status() {
-    local status="$1" downloaded="$2" deficit="$3" finished="$4" tmp
+    local status="$1" downloaded="$2" deficit="$3" finished="$4" cooldown_until="${5:-0}" tmp
     mkdir -p "$CONFIG_DIR"
     tmp="$(mktemp "$CONFIG_DIR/dlstatus.XXXXXX")"
     cat > "$tmp" <<EOF
@@ -705,6 +1220,7 @@ WORKER_STATUS=$status
 WORKER_DOWNLOADED=$downloaded
 WORKER_DEFICIT=$deficit
 WORKER_FINISHED_EPOCH=$finished
+WORKER_COOLDOWN_UNTIL=$cooldown_until
 EOF
     mv "$tmp" "$DOWNLOAD_STATUS_FILE"
 }
@@ -714,6 +1230,7 @@ read_worker_status() {
     W_DOWNLOADED=0
     W_DEFICIT=0
     W_FINISHED_EPOCH=0
+    W_COOLDOWN_UNTIL=0
     [ -f "$DOWNLOAD_STATUS_FILE" ] || return 1
     local k v
     while IFS='=' read -r k v; do
@@ -722,18 +1239,81 @@ read_worker_status() {
             WORKER_DOWNLOADED) W_DOWNLOADED="$v" ;;
             WORKER_DEFICIT) W_DEFICIT="$v" ;;
             WORKER_FINISHED_EPOCH) W_FINISHED_EPOCH="$v" ;;
+            WORKER_COOLDOWN_UNTIL) W_COOLDOWN_UNTIL="$v" ;;
         esac
     done < "$DOWNLOAD_STATUS_FILE"
     is_uint "$W_DOWNLOADED" || W_DOWNLOADED=0
     is_uint "$W_DEFICIT" || W_DEFICIT=0
     is_uint "$W_FINISHED_EPOCH" || W_FINISHED_EPOCH=0
+    is_uint "$W_COOLDOWN_UNTIL" || W_COOLDOWN_UNTIL=0
     return 0
+}
+
+write_worker_ctrl() {
+    local mode="$1" tmp
+    mkdir -p "$CONFIG_DIR"
+    tmp="$(mktemp "$CONFIG_DIR/wctrl.XXXXXX")"
+    printf '%s\n' "$mode" > "$tmp"
+    mv "$tmp" "$WORKER_CTRL_FILE"
+}
+
+read_worker_ctrl() {
+    local mode='0'
+    if [ -r "$WORKER_CTRL_FILE" ]; then
+        IFS= read -r mode < "$WORKER_CTRL_FILE" 2>/dev/null || mode='0'
+    fi
+    is_uint "$mode" || mode=0
+    printf '%s' "$mode"
+}
+
+calc_congestion_cooldown_until() {
+    local now="$1" min_cd cd_sec
+    if [ "$DOWNLOAD_CONGESTION_COOLDOWN_SECONDS" -le 0 ]; then
+        printf '0'
+        return
+    fi
+    min_cd=$((DOWNLOAD_CONGESTION_COOLDOWN_SECONDS / 2))
+    [ "$min_cd" -ge 1 ] || min_cd=1
+    cd_sec=$((min_cd + RANDOM % (DOWNLOAD_CONGESTION_COOLDOWN_SECONDS - min_cd + 1)))
+    printf '%s' "$((now + cd_sec))"
+}
+
+select_next_download_source() {
+    local _sn_now="$1" _sn_failed="$2" _sn_out_url="$3" _sn_out_ip="$4" _sn_out_host="$5" _sn_out_port="$6"
+    local _sn_cand _sn_ip='' _sn_h='' _sn_p=''
+    while IFS= read -r _sn_cand; do
+        [ -n "$_sn_cand" ] || continue
+        [[ "$_sn_failed" == *"|$_sn_cand|"* ]] && continue
+        if source_in_cooldown "$_sn_cand" "$_sn_now"; then
+            continue
+        fi
+        if [ "$DOWNLOAD_CN_PREFLIGHT" = true ]; then
+            if ! preflight_url_cn "$_sn_cand" _sn_ip; then
+                log "跳过下载源 $_sn_cand：未通过大陆 IP 归属预检（疑似 DNS 污染或非大陆节点），冷却 30 分钟"
+                mark_source_cooldown "$_sn_cand" $((_sn_now + 1800)) "non_cn_or_dns"
+                continue
+            fi
+            clear_source_cooldown "$_sn_cand"
+        fi
+        extract_url_host_port "$_sn_cand" _sn_h _sn_p
+        printf -v "$_sn_out_url" '%s' "$_sn_cand"
+        printf -v "$_sn_out_ip" '%s' "$_sn_ip"
+        printf -v "$_sn_out_host" '%s' "$_sn_h"
+        printf -v "$_sn_out_port" '%s' "$_sn_p"
+        return 0
+    done < <(build_candidate_urls)
+    return 1
 }
 
 run_download_worker() {
     local deficit="$1" target_hour="$2"
     local downloaded=0 unit_bytes=0 batch=1 max_batch=50 round_start round_deadline now remaining_time
-    local escaped_url batch_cfg batch_out batch_err curl_pid='' curl_ok=0 got=0 failed=0 timed_out=0 final_status err_msg i
+    local current_url='' resolved_ip='' url_host='' url_port='' failed_in_round='|' use_range=1 req_bytes=0
+    local escaped_url='' batch_cfg batch_out batch_err curl_pid='' curl_ok=0 got=0 failed=0 timed_out=0 peak_paused=0
+    local congestion_aborted=0 cooldown_until=0 slow_batches=0 slow_source_switches=0
+    local batch_start_cs=0 batch_end_cs=0 batch_cs=0
+    local final_status err_msg i busy_mode=0 busy_logged=0 eff_limit=0 pct=100 target_batch_bytes=33554432
+    local min_cool=0 cool_sec=0 transient_fails=0
     local -a curl_args
 
     batch_cfg="$(mktemp "$CONFIG_DIR/curlcfg.XXXXXX")"
@@ -750,17 +1330,23 @@ run_download_worker() {
     trap worker_cleanup EXIT
     trap 'exit 143' INT TERM
 
-    escaped_url="${DOWNLOAD_URL//\\/\\\\}"
-    escaped_url="${escaped_url//\"/\\\"}"
-
     now_epoch_var round_start
     round_deadline=0
     if [ "$DOWNLOAD_TIMEOUT_SECONDS" -gt 0 ]; then
         round_deadline=$((round_start + DOWNLOAD_TIMEOUT_SECONDS))
     fi
 
+    if ! select_next_download_source "$round_start" "$failed_in_round" current_url resolved_ip url_host url_port; then
+        write_worker_status "失败" 0 "$deficit" "$round_start" 0
+        log "小时 ${target_hour} 目标缺口：${deficit} bytes，无可用下载源（均未通过大陆 IP 预检或处于冷却中）"
+        return 0
+    fi
+
+    escaped_url="${current_url//\\/\\\\}"
+    escaped_url="${escaped_url//\"/\\\"}"
+
     write_worker_status "下载中" 0 "$deficit" 0
-    log "小时 ${target_hour} 目标缺口：${deficit} bytes，异步开始下载：$DOWNLOAD_URL"
+    log "小时 ${target_hour} 目标缺口：${deficit} bytes，异步开始下载：$current_url（预检 IP=${resolved_ip:-未启用}）"
 
     while [ "$deficit" -gt 0 ]; do
         now_epoch_var now
@@ -774,10 +1360,54 @@ run_download_worker() {
             fi
         fi
 
+        if [ "$PEAK_DOWNLOAD_MODE" = pause ] && is_peak_now "$now"; then
+            peak_paused=1
+            log "当前处于北京时间晚高峰（PEAK_DOWNLOAD_MODE=pause），暂停本轮剩余补流"
+            break
+        fi
+
+        busy_mode=0
+        if [ "$DOWNLOAD_BUSY_AVOID" = true ]; then
+            busy_mode="$(read_worker_ctrl)"
+            if [ "$busy_mode" -ge 2 ]; then
+                if [ "$busy_logged" -eq 0 ]; then
+                    log "检测到业务出站高负载或重传自保，补流暂停避让"
+                    busy_logged=1
+                fi
+                sleep 5
+                continue
+            fi
+        fi
+        busy_logged=0
+
+        eff_limit=0
+        if [ -n "$DOWNLOAD_RATE_LIMIT" ] && [ "$DOWNLOAD_RATE_LIMIT" -gt 0 ]; then
+            eff_limit="$DOWNLOAD_RATE_LIMIT"
+            if [ "$PEAK_DOWNLOAD_MODE" = half ] && is_peak_now "$now"; then
+                eff_limit=$((eff_limit / 2))
+            fi
+            if [ "$busy_mode" -eq 1 ]; then
+                eff_limit=$((eff_limit / 2))
+            fi
+            if [ "$DOWNLOAD_JITTER_MIN_PCT" -lt 100 ]; then
+                pct=$((DOWNLOAD_JITTER_MIN_PCT + RANDOM % (100 - DOWNLOAD_JITTER_MIN_PCT + 1)))
+                eff_limit=$((eff_limit * pct / 100))
+            fi
+            [ "$eff_limit" -ge 65536 ] || eff_limit=65536
+        fi
+
+        if [ "$eff_limit" -gt 0 ]; then
+            target_batch_bytes=$((eff_limit * 8))
+            [ "$target_batch_bytes" -ge 2097152 ] || target_batch_bytes=2097152
+            [ "$target_batch_bytes" -le 33554432 ] || target_batch_bytes=33554432
+        else
+            target_batch_bytes=33554432
+        fi
+
         if [ "$unit_bytes" -gt 0 ]; then
             batch=$((deficit / unit_bytes))
             [ "$batch" -ge 1 ] || batch=1
-            local bytes_cap_batch=$((33554432 / unit_bytes))
+            local bytes_cap_batch=$((target_batch_bytes / unit_bytes))
             [ "$bytes_cap_batch" -ge 1 ] || bytes_cap_batch=1
             [ "$batch" -le "$bytes_cap_batch" ] || batch="$bytes_cap_batch"
             [ "$batch" -le "$max_batch" ] || batch="$max_batch"
@@ -792,12 +1422,22 @@ run_download_worker() {
 
         curl_args=(-fL --retry 2 --connect-timeout 15 -sS -w '%{size_download}\n')
         [ "$remaining_time" -gt 0 ] && curl_args+=(--max-time "$remaining_time")
-        [ -n "$DOWNLOAD_RATE_LIMIT" ] && [ "$DOWNLOAD_RATE_LIMIT" -gt 0 ] && curl_args+=(--limit-rate "$DOWNLOAD_RATE_LIMIT")
+        [ "$eff_limit" -gt 0 ] && curl_args+=(--limit-rate "$eff_limit")
+        [ -n "$resolved_ip" ] && curl_args+=(--resolve "${url_host}:${url_port}:${resolved_ip}")
+        if [ "$use_range" -eq 1 ]; then
+            req_bytes="$deficit"
+            [ "$req_bytes" -le 8388608 ] || req_bytes=8388608
+            curl_args+=(--range "0-$((req_bytes - 1))")
+        fi
 
+        read_uptime_cs_var batch_start_cs
         curl "${curl_args[@]}" -K "$batch_cfg" > "$batch_out" 2>"$batch_err" &
         curl_pid=$!
         if wait "$curl_pid"; then curl_ok=1; else curl_ok=0; fi
         curl_pid=""
+        read_uptime_cs_var batch_end_cs
+        batch_cs=$((batch_end_cs - batch_start_cs))
+        [ "$batch_cs" -gt 0 ] || batch_cs=1
 
         got="$(awk '{if ($1 ~ /^[0-9]+([.][0-9]+)?$/) s+=$1} END {printf "%.0f", s+0}' "$batch_out" 2>/dev/null || printf '0')"
         is_uint "$got" || got=0
@@ -820,27 +1460,98 @@ run_download_worker() {
             if [ "$round_deadline" -gt 0 ] && [ "$now" -ge "$round_deadline" ]; then
                 timed_out=1
                 log "补充下载达到单轮总超时上限（${DOWNLOAD_TIMEOUT_SECONDS}s），结束本轮"
-            else
-                failed=1
-                err_msg="$(head -n 1 "$batch_err" 2>/dev/null || true)"
-                log "下载失败（${err_msg:-curl 返回错误}），下一小时重试"
+                break
             fi
+            if [ "$use_range" -eq 1 ] && [ "$got" -eq 0 ] && [ "$transient_fails" -eq 0 ]; then
+                use_range=0
+                log "下载源 $current_url 不兼容 Range 分段或返回异常，回退普通 GET 重试"
+                continue
+            fi
+            transient_fails=$((transient_fails + 1))
+            err_msg="$(head -n 1 "$batch_err" 2>/dev/null || true)"
+            if [ "$transient_fails" -le 2 ] && { [ "$round_deadline" -eq 0 ] || [ $((round_deadline - now)) -gt 20 ]; }; then
+                log "下载批次失败（${err_msg:-curl 返回错误}），15s 后退避重试（第 ${transient_fails}/2 次）"
+                sleep 15
+                continue
+            fi
+            mark_source_cooldown "$current_url" $((now + 300)) "download_failed"
+            failed_in_round+="${current_url}|"
+            if select_next_download_source "$now" "$failed_in_round" current_url resolved_ip url_host url_port; then
+                escaped_url="${current_url//\\/\\\\}"
+                escaped_url="${escaped_url//\"/\\\"}"
+                unit_bytes=0
+                transient_fails=0
+                use_range=1
+                slow_batches=0
+                log "主源连续失败（${err_msg:-curl 返回错误}），自动切换备用下载源：$current_url（预检 IP=${resolved_ip:-未启用}）"
+                continue
+            fi
+            failed=1
+            [ "$DOWNLOAD_CONGESTION_BACKOFF" = true ] && cooldown_until="$(calc_congestion_cooldown_until "$now")"
+            log "所有可用下载源均失败（最后错误：${err_msg:-curl 返回错误}），下一小时重试"
             break
         fi
+        transient_fails=0
         [ "$got" -gt 0 ] || break
+
+        if [ "$DOWNLOAD_CONGESTION_BACKOFF" = true ] && [ "$eff_limit" -gt 0 ] && [ "$deficit" -gt 0 ] && [ "$batch_cs" -ge 200 ] && [ "$got" -ge 65536 ]; then
+            if (( got * 10000 < eff_limit * batch_cs * DOWNLOAD_CONGESTION_RATIO_PCT )); then
+                slow_batches=$((slow_batches + 1))
+                log "补充下载速率衰减（本批实测 $(awk -v g="$got" -v cs="$batch_cs" 'BEGIN {printf "%.2f", g*800/(cs*1000000)}') Mbps < 阈值 $(awk -v e="$eff_limit" -v p="$DOWNLOAD_CONGESTION_RATIO_PCT" 'BEGIN {printf "%.2f", e*8/1000000*p/100}') Mbps，连续 ${slow_batches}/${DOWNLOAD_CONGESTION_SLOW_BATCHES} 批）"
+                if [ "$slow_batches" -ge "$DOWNLOAD_CONGESTION_SLOW_BATCHES" ]; then
+                    now_epoch_var now
+                    mark_source_cooldown "$current_url" $((now + 1800)) "slow_source"
+                    failed_in_round+="${current_url}|"
+                    slow_source_switches=$((slow_source_switches + 1))
+                    if [ "$slow_source_switches" -le 1 ] && select_next_download_source "$now" "$failed_in_round" current_url resolved_ip url_host url_port; then
+                        escaped_url="${current_url//\\/\\\\}"
+                        escaped_url="${escaped_url//\"/\\\"}"
+                        unit_bytes=0
+                        transient_fails=0
+                        use_range=1
+                        slow_batches=0
+                        log "当前源持续低速，切换备用下载源验证：$current_url（预检 IP=${resolved_ip:-未启用}）"
+                        continue
+                    fi
+                    congestion_aborted=1
+                    cooldown_until="$(calc_congestion_cooldown_until "$now")"
+                    log "连续 ${slow_batches} 批下载速率低于预期 ${DOWNLOAD_CONGESTION_RATIO_PCT}%，疑似入站拥塞/限速，中止本轮补流并冷却 $((cooldown_until > now ? cooldown_until - now : 0))s"
+                    break
+                fi
+            else
+                slow_batches=0
+            fi
+        fi
+
+        if [ "$deficit" -gt 0 ] && [ "$DOWNLOAD_COOLDOWN_SECONDS" -gt 0 ]; then
+            min_cool=$((DOWNLOAD_COOLDOWN_SECONDS / 2))
+            [ "$min_cool" -ge 1 ] || min_cool=1
+            cool_sec=$((min_cool + RANDOM % (DOWNLOAD_COOLDOWN_SECONDS - min_cool + 1)))
+            if [ "$round_deadline" -gt 0 ]; then
+                now_epoch_var now
+                remaining_time=$((round_deadline - now))
+                [ "$remaining_time" -gt 0 ] || continue
+                [ "$cool_sec" -lt "$remaining_time" ] || cool_sec="$remaining_time"
+            fi
+            [ "$cool_sec" -gt 0 ] && sleep "$cool_sec"
+        fi
     done
 
     now_epoch_var now
     if [ "$deficit" -le 0 ]; then
         final_status="已完成"
+    elif [ "$congestion_aborted" -eq 1 ]; then
+        final_status="拥塞退避"
     elif [ "$failed" -eq 1 ]; then
         final_status="失败"
+    elif [ "$peak_paused" -eq 1 ]; then
+        final_status="晚高峰暂停"
     elif [ "$timed_out" -eq 1 ]; then
         final_status="部分完成"
     else
         final_status="部分完成"
     fi
-    write_worker_status "$final_status" "$downloaded" "$deficit" "$now"
+    write_worker_status "$final_status" "$downloaded" "$deficit" "$now" "$cooldown_until"
     log "本轮下载结束（${final_status}），实收 ${downloaded} bytes，剩余缺口：${deficit} bytes"
 }
 
@@ -883,6 +1594,11 @@ poll_download_worker() {
             else
                 now_epoch_var now
                 ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+            fi
+            if [ "$W_COOLDOWN_UNTIL" -gt 0 ]; then
+                ST_DOWNLOAD_COOLDOWN_UNTIL="$W_COOLDOWN_UNTIL"
+            elif [ "$ST_DOWNLOAD_LAST_STATUS" = "已完成" ]; then
+                ST_DOWNLOAD_COOLDOWN_UNTIL=0
             fi
         else
             ST_DOWNLOAD_LAST_STATUS="失败"
@@ -951,6 +1667,20 @@ trigger_hourly_check() {
         return 0
     fi
 
+    if [ "$PEAK_DOWNLOAD_MODE" = pause ] && is_peak_now "$now"; then
+        ST_DOWNLOAD_LAST_STATUS="晚高峰暂停"
+        ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+        log "小时 ${target_hour} 缺口 ${deficit} bytes，当前处于北京时间晚高峰（PEAK_DOWNLOAD_MODE=pause），跳过本轮补流"
+        return 0
+    fi
+
+    if [ "$DOWNLOAD_CONGESTION_BACKOFF" = true ] && [ "$ST_DOWNLOAD_COOLDOWN_UNTIL" -gt "$now" ]; then
+        ST_DOWNLOAD_LAST_STATUS="拥塞退避"
+        ST_DOWNLOAD_LAST_FINISHED_EPOCH="$now"
+        log "小时 ${target_hour} 缺口 ${deficit} bytes，处于入站拥塞退避冷却期（剩余 $((ST_DOWNLOAD_COOLDOWN_UNTIL - now))s），跳过本轮补流"
+        return 0
+    fi
+
     rm -f "$DOWNLOAD_STATUS_FILE"
     WORKER_REPORTED_BYTES=0
     ST_DOWNLOAD_LAST_STATUS="下载中"
@@ -970,9 +1700,12 @@ cleanup_run() {
     fi
     ST_CURRENT_RATE="none"
     ST_ACTIVE_QDISC="none"
+    ST_ACTIVE_PROFILE="offpeak"
     ST_ACTIVE_SECONDS=0
+    ST_RETRANS_PCT="0.0"
+    ST_RETRANS_ALERT=0
     state_save_all 2>/dev/null || true
-    rm -f "$PID_FILE" "$DOWNLOAD_PID_FILE"
+    rm -f "$PID_FILE" "$DOWNLOAD_PID_FILE" "$WORKER_CTRL_FILE"
     RUN_IFACE=''
 }
 
@@ -983,6 +1716,7 @@ show_dashboard() {
     local hour_rx hour_tx month_rx month_tx business_hour_rx business_month_rx effective_hour_rx effective_month_rx
     local target gap ratio month_target month_gap rate_label qdisc_label direction_text
     local service_color download_color download_state gap_color month_start_time
+    local profile_label active_stages_disp retrans_label retrans_color peak_dl_label
     local blue='' green='' yellow='' cyan='' dim='' reset=''
 
     if [ "$COLOR_OUTPUT" -eq 1 ] || [ -t 1 ]; then
@@ -1074,6 +1808,33 @@ show_dashboard() {
     if [ "$service_state" = active ]; then service_color="$green"; else service_color="$yellow"; fi
     if [ "$DOWNLOAD_ENABLED" = true ]; then download_state="已开启"; download_color="$green"; else download_state="已关闭"; download_color="$dim"; fi
     if [ "$gap" -eq 0 ]; then gap_color="$green"; else gap_color="$yellow"; fi
+    if [ "$PEAK_ENABLED" = true ]; then
+        if is_peak_now "$now"; then
+            profile_label="晚高峰 (${PEAK_WINDOW})"
+            active_stages_disp="$PEAK_RATE_STAGES"
+        else
+            profile_label="平峰 (晚高峰 ${PEAK_WINDOW})"
+            active_stages_disp="$RATE_STAGES"
+        fi
+    else
+        profile_label="平峰 (晚高峰已关闭)"
+        active_stages_disp="$RATE_STAGES"
+    fi
+    if [ "$RETRANS_ENABLED" != true ]; then
+        retrans_label="已关闭"
+        retrans_color="$dim"
+    elif [ "$ST_RETRANS_ALERT" -eq 1 ]; then
+        retrans_label="应急锁定 (${ST_RETRANS_PCT}% ≥ ${RETRANS_TRIGGER_PCT}%)"
+        retrans_color="$yellow"
+    else
+        retrans_label="正常 (${ST_RETRANS_PCT}%)"
+        retrans_color="$green"
+    fi
+    case "$PEAK_DOWNLOAD_MODE" in
+        half) peak_dl_label="晚高峰折半" ;;
+        pause) peak_dl_label="晚高峰暂停" ;;
+        *) peak_dl_label="晚高峰全速" ;;
+    esac
 
     printf '%s=== 自适应限速与流量管理 v%s ===%s\n' "$blue" "$SCRIPT_VERSION" "$reset"
     printf '%s服务：%s%-10s%s | 网卡：%s%-12s%s | 限速方向：%s%s%s | 队列：%s%s%s\n' \
@@ -1083,9 +1844,11 @@ show_dashboard() {
     else
         printf '流量统计模式：%s整卡统计%s\n' "$cyan" "$reset"
     fi
-    printf '当前限速：%s%s%s | 活跃计时：%s%ss%s\n' \
-        "$yellow" "$rate_label" "$reset" "$yellow" "$ST_ACTIVE_SECONDS" "$reset"
-    printf '限速阶段：%s%s%s\n' "$cyan" "$(format_rate_stages)" "$reset"
+    printf '当前限速：%s%s%s | 活跃计时：%s%ss%s | 时段：%s%s%s\n' \
+        "$yellow" "$rate_label" "$reset" "$yellow" "$ST_ACTIVE_SECONDS" "$reset" "$cyan" "$profile_label" "$reset"
+    printf '生效阶段：%s%s%s\n' "$cyan" "$(format_rate_stages "$active_stages_disp")" "$reset"
+    printf '重传自保：%s%s%s（≥%s%%/%ss 应急 ≤%sM）| CAKE：%s%sms/%s%s\n' \
+        "$retrans_color" "$retrans_label" "$reset" "$RETRANS_TRIGGER_PCT" "$RETRANS_TRIGGER_SECONDS" "$RETRANS_EMERGENCY_MBPS" "$cyan" "$CAKE_RTT_MS" "$CAKE_OVERHEAD" "$reset"
     if [ "$RECOVERY_MODE" = gradual ]; then
         printf '高载降挡：≥ %s%s Mbps%s | 渐进回血：< %s%s Mbps%s（%s%sx%s，底挡缓冲 %s%ss%s）| 北京时间：%s%s%s\n' \
             "$yellow" "$ACTIVE_RATE_MBPS" "$reset" "$yellow" "$RECOVERY_RATE_MBPS" "$reset" "$cyan" "$RECOVERY_DECAY_RATIO" "$reset" "$yellow" "$RECOVERY_SECONDS" "$reset" "$cyan" "$beijing_now" "$reset"
@@ -1099,10 +1862,22 @@ show_dashboard() {
         "$(if [ "$TRAFFIC_STATS_MODE" = port ]; then printf '代理入站估算'; else printf '自然入站约'; fi)" "$(format_bytes "$business_hour_rx")" "$(format_bytes "$ST_HOUR_DOWNLOAD_BYTES")"
     printf '当前小时目标：出站 × %s%s%s = %s%s%s | 当前小时缺口：%s%s%s\n' \
         "$yellow" "$DOWNLOAD_RX_FRACTION" "$reset" "$green" "$(format_bytes "$target")" "$reset" "$gap_color" "$(format_bytes "$gap")" "$reset"
-    printf '补充下载：%s%s%s | 速率上限：%s%s Mbps%s | 单轮超时：%s%ss%s | 来源：%s腾讯镜像%s\n' \
-        "$download_color" "$download_state" "$reset" "$yellow" "$(awk -v bytes="${DOWNLOAD_RATE_LIMIT:-0}" 'BEGIN {if (bytes > 0) printf "%.1f", bytes*8/1000000; else printf "不限速"}')" "$reset" "$yellow" "$DOWNLOAD_TIMEOUT_SECONDS" "$reset" "$blue" "$reset"
-    printf '补充记录：%s%s%s | 检查缺口：%s | 本次：%s%s%s | 上次：%s | 下次：%s | 累计：%s\n' \
-        "$download_color" "$ST_DOWNLOAD_LAST_STATUS" "$reset" "$(format_bytes "$ST_DOWNLOAD_LAST_DEFICIT_BYTES")" "$cyan" "$(format_bytes "$ST_DOWNLOAD_LAST_BYTES")" "$reset" "$(format_time "$ST_DOWNLOAD_LAST_CHECK_EPOCH")" "$(format_time "$ST_DOWNLOAD_NEXT_CHECK_EPOCH")" "$(format_bytes "$ST_DOWNLOAD_TOTAL_BYTES")"
+    local backup_count=0
+    if [ -n "${DOWNLOAD_BACKUP_URLS:-}" ]; then
+        local -a _bk_arr=()
+        IFS=',' read -ra _bk_arr <<< "$DOWNLOAD_BACKUP_URLS"
+        backup_count="${#_bk_arr[@]}"
+    fi
+    printf '补充下载：%s%s%s | 速率上限：%s%s Mbps%s | 源池：%s1+%s 源（CN预检%s）%s\n' \
+        "$download_color" "$download_state" "$reset" "$yellow" "$(awk -v bytes="${DOWNLOAD_RATE_LIMIT:-0}" 'BEGIN {if (bytes > 0) printf "%.1f", bytes*8/1000000; else printf "不限速"}')" "$reset" "$cyan" "$backup_count" "$([ "$DOWNLOAD_CN_PREFLIGHT" = true ] && printf '开' || printf '关')" "$reset"
+    printf '补充策略：%s%s / 抖动%s%% / 避让%s / 拥塞退避%s%s\n' \
+        "$cyan" "$peak_dl_label" "$DOWNLOAD_JITTER_MIN_PCT" "$([ "$DOWNLOAD_BUSY_AVOID" = true ] && printf '开' || printf '关')" "$([ "$DOWNLOAD_CONGESTION_BACKOFF" = true ] && printf '开' || printf '关')" "$reset"
+    local cooldown_suffix=''
+    if [ "$DOWNLOAD_CONGESTION_BACKOFF" = true ] && [ "$ST_DOWNLOAD_COOLDOWN_UNTIL" -gt "$now" ]; then
+        cooldown_suffix="（冷却至 $(format_time "$ST_DOWNLOAD_COOLDOWN_UNTIL")）"
+    fi
+    printf '补充记录：%s%s%s%s | 检查缺口：%s | 本次：%s%s%s | 上次：%s | 下次：%s | 累计：%s\n' \
+        "$download_color" "$ST_DOWNLOAD_LAST_STATUS" "$cooldown_suffix" "$reset" "$(format_bytes "$ST_DOWNLOAD_LAST_DEFICIT_BYTES")" "$cyan" "$(format_bytes "$ST_DOWNLOAD_LAST_BYTES")" "$reset" "$(format_time "$ST_DOWNLOAD_LAST_CHECK_EPOCH")" "$(format_time "$ST_DOWNLOAD_NEXT_CHECK_EPOCH")" "$(format_bytes "$ST_DOWNLOAD_TOTAL_BYTES")"
     printf '本月累计（北京时间）：统计入站 %s | 出站 %s | 目标入站 %s\n' \
         "$(format_bytes "$month_rx")" "$(format_bytes "$month_tx")" "$(format_bytes "$month_target")"
     printf '本月入站拆分：%s %s | 补充下载 %s | 合计用于目标 %s\n' \
@@ -1124,8 +1899,15 @@ run() {
     local prev_raw_rx=0 prev_raw_tx=0 raw_rx=0 raw_tx=0 rx=0 tx=0
     local prev_cs=0 now_cs=0 dt_cs=100 d_rx=0 d_tx=0 sample_bytes=0 sample_bps=0
     local active_threshold_bps=0 recovery_threshold_bps=0 recovery_cs=0 decay_ratio_pct=100
+    local active_profile='offpeak' new_profile='offpeak' active_stages="$RATE_STAGES"
     local finite_stage_sec=0 max_elapsed_cs=0 decay_cs=0 elapsed_cs=0 low_rate_cs=0 elapsed=0
-    local current_rate='' applied_rate='' last_state_flush=0 last_port_poll=0 state_dirty=0
+    local current_rate='' stage_target='' applied_rate='' last_state_flush=0 last_port_poll=0 last_qdisc_check=0 state_dirty=0
+    local snmp_ok=0 cur_out=0 cur_ret=0 prev_out=0 prev_ret=0 d_out=0 d_ret=0
+    local win_idx=0 win_out_sum=0 win_ret_sum=0 tx15_idx=0 tx15_bytes_sum=0 tx15_cs_sum=0 tx15_bps=0
+    local retrans_win=30 retrans_min_bps=0 retrans_trigger_x10=80 retrans_clear_x10=30 retrans_trigger_cs=1500
+    local retrans_pct_x10=0 retrans_pct_str='0.0' retrans_high_cs=0 retrans_alert=0 active_flow=0
+    local busy_mode=0 new_busy_mode=0 i
+    local -a win_out_arr=() win_ret_arr=() tx15_bytes_arr=() tx15_cs_arr=()
 
     iface="$(detect_iface)" || die "无法检测默认路由网卡"
     [ -n "$iface" ] || die "无法检测默认路由网卡"
@@ -1155,14 +1937,40 @@ run() {
     recovery_cs=$((RECOVERY_SECONDS * 100))
     decay_ratio_pct="$(awk -v r="$RECOVERY_DECAY_RATIO" 'BEGIN {printf "%.0f", r*100}')"
     [ "$decay_ratio_pct" -gt 0 ] || decay_ratio_pct=100
-    finite_stage_sec="$(finite_stage_seconds)"
-    max_elapsed_cs=$(((finite_stage_sec + RECOVERY_SECONDS) * 100))
+
+    retrans_win="$RETRANS_WINDOW_SECONDS"
+    [ "$retrans_win" -ge 10 ] || retrans_win=30
+    retrans_min_bps="$(awk -v m="$RETRANS_MIN_RATE_MBPS" 'BEGIN {printf "%.0f", m*1000000}')"
+    retrans_trigger_x10="$(awk -v p="$RETRANS_TRIGGER_PCT" 'BEGIN {printf "%.0f", p*10}')"
+    retrans_clear_x10="$(awk -v p="$RETRANS_CLEAR_PCT" 'BEGIN {printf "%.0f", p*10}')"
+    retrans_trigger_cs=$((RETRANS_TRIGGER_SECONDS * 100))
+    for ((i = 0; i < retrans_win; i++)); do
+        win_out_arr[i]=0
+        win_ret_arr[i]=0
+    done
+    for ((i = 0; i < 15; i++)); do
+        tx15_bytes_arr[i]=0
+        tx15_cs_arr[i]=0
+    done
+    if [ "$RETRANS_ENABLED" = true ] && read_tcp_snmp_vars prev_out prev_ret; then
+        snmp_ok=1
+    fi
 
     read_counters_vars "$iface" prev_raw_rx prev_raw_tx
     read_uptime_cs_var prev_cs
     now_epoch_var now
     beijing_hour_month_vars "$now" hour month
     identity="$(stats_identity "$iface")"
+
+    if is_peak_now "$now"; then
+        active_profile="peak"
+        active_stages="$PEAK_RATE_STAGES"
+    else
+        active_profile="offpeak"
+        active_stages="$RATE_STAGES"
+    fi
+    finite_stage_sec="$(finite_stage_seconds "$active_stages")"
+    max_elapsed_cs=$(((finite_stage_sec + RECOVERY_SECONDS) * 100))
 
     if ! read_stats_counters_vars "$iface" rx tx; then
         rx=0; tx=0
@@ -1264,16 +2072,21 @@ run() {
     fi
 
     ST_STATS_SCHEMA=2
-    applied_rate="$(stage_rate 0)"
+    applied_rate="$(stage_rate 0 "$active_stages")"
     apply_rate "$iface" "$applied_rate"
     ST_CURRENT_RATE="$applied_rate"
     ST_ACTIVE_QDISC="$ACTIVE_QDISC_LABEL"
+    ST_ACTIVE_PROFILE="$active_profile"
     ST_ACTIVE_SECONDS=0
+    ST_RETRANS_PCT="0.0"
+    ST_RETRANS_ALERT=0
+    write_worker_ctrl 0
     last_state_flush="$now"
     last_port_poll="$now"
+    last_qdisc_check="$now"
     state_save_all
 
-    log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，队列=${ACTIVE_QDISC_LABEL}（配置=$QDISC_TYPE），阶段=$RATE_STAGES，降挡≥${ACTIVE_RATE_MBPS}M/回血<${RECOVERY_RATE_MBPS}M（${RECOVERY_MODE} ${RECOVERY_DECAY_RATIO}x，缓冲${RECOVERY_SECONDS}s），初始限速=${applied_rate} Mbps，目标倍率=$DOWNLOAD_RX_FRACTION"
+    log "启动 v$SCRIPT_VERSION，网卡=$iface，统计=$identity，方向=$DIRECTION，队列=${ACTIVE_QDISC_LABEL}（配置=$QDISC_TYPE，CAKE_RTT=${CAKE_RTT_MS}ms/${CAKE_OVERHEAD}），当前时段=${active_profile}，生效阶段=${active_stages}，晚高峰=${PEAK_ENABLED}(${PEAK_WINDOW})，重传自保=${RETRANS_ENABLED}(≥${RETRANS_TRIGGER_PCT}%/${RETRANS_TRIGGER_SECONDS}s->${RETRANS_EMERGENCY_MBPS}M)，降挡≥${ACTIVE_RATE_MBPS}M/回血<${RECOVERY_RATE_MBPS}M（${RECOVERY_MODE} ${RECOVERY_DECAY_RATIO}x，缓冲${RECOVERY_SECONDS}s），初始限速=${applied_rate} Mbps，目标倍率=$DOWNLOAD_RX_FRACTION"
 
     while :; do
         sleep 1 &
@@ -1283,6 +2096,8 @@ run() {
 
         read_counters_vars "$iface" raw_rx raw_tx
         read_uptime_cs_var now_cs
+        now_epoch_var now
+        beijing_hour_month_vars "$now" hour month
         dt_cs=$((now_cs - prev_cs))
         [ "$dt_cs" -gt 0 ] || dt_cs=100
         prev_cs="$now_cs"
@@ -1291,6 +2106,86 @@ run() {
         if [ "$raw_tx" -ge "$prev_raw_tx" ]; then d_tx=$((raw_tx - prev_raw_tx)); else d_tx="$raw_tx"; fi
         prev_raw_rx="$raw_rx"
         prev_raw_tx="$raw_tx"
+
+        # 维护 15 秒出站均速窗口，用于 TCP 重传率活跃门限判断
+        tx15_bytes_sum=$((tx15_bytes_sum - tx15_bytes_arr[tx15_idx] + d_tx))
+        tx15_cs_sum=$((tx15_cs_sum - tx15_cs_arr[tx15_idx] + dt_cs))
+        tx15_bytes_arr[tx15_idx]="$d_tx"
+        tx15_cs_arr[tx15_idx]="$dt_cs"
+        tx15_idx=$(((tx15_idx + 1) % 15))
+        if [ "$tx15_cs_sum" -gt 0 ]; then
+            tx15_bps=$((tx15_bytes_sum * 800 / tx15_cs_sum))
+        else
+            tx15_bps=0
+        fi
+
+        # 30 秒滑动窗口 TCP 重传率异常自保
+        if [ "$snmp_ok" -eq 1 ] && read_tcp_snmp_vars cur_out cur_ret; then
+            if [ "$cur_out" -ge "$prev_out" ]; then d_out=$((cur_out - prev_out)); else d_out=0; fi
+            if [ "$cur_ret" -ge "$prev_ret" ]; then d_ret=$((cur_ret - prev_ret)); else d_ret=0; fi
+            prev_out="$cur_out"
+            prev_ret="$cur_ret"
+            win_out_sum=$((win_out_sum - win_out_arr[win_idx] + d_out))
+            win_ret_sum=$((win_ret_sum - win_ret_arr[win_idx] + d_ret))
+            win_out_arr[win_idx]="$d_out"
+            win_ret_arr[win_idx]="$d_ret"
+            win_idx=$(((win_idx + 1) % retrans_win))
+            if [ "$win_out_sum" -gt 0 ]; then
+                retrans_pct_x10=$((win_ret_sum * 1000 / win_out_sum))
+            else
+                retrans_pct_x10=0
+            fi
+            retrans_pct_str="$((retrans_pct_x10 / 10)).$((retrans_pct_x10 % 10))"
+            ST_RETRANS_PCT="$retrans_pct_str"
+
+            if [ "$tx15_bps" -ge "$retrans_min_bps" ] && [ "$win_out_sum" -ge "$RETRANS_MIN_OUTSEGS" ]; then
+                active_flow=1
+            else
+                active_flow=0
+            fi
+
+            if [ "$active_flow" -eq 1 ] && [ "$retrans_pct_x10" -ge "$retrans_trigger_x10" ]; then
+                retrans_high_cs=$((retrans_high_cs + dt_cs))
+                if [ "$retrans_high_cs" -ge "$retrans_trigger_cs" ] && [ "$retrans_alert" -eq 0 ]; then
+                    retrans_alert=1
+                    ST_RETRANS_ALERT=1
+                    elapsed_cs="$(advance_one_stage_elapsed_cs "$((elapsed_cs / 100))" "$active_stages")"
+                    if [ "$RECOVERY_MODE" = gradual ] && [ "$elapsed_cs" -gt "$max_elapsed_cs" ]; then
+                        elapsed_cs="$max_elapsed_cs"
+                    fi
+                    state_dirty=1
+                    log "重传率异常自保触发：${retrans_win}s 重传率 ${retrans_pct_str}%（OutSegs=${win_out_sum}, Retrans=${win_ret_sum}），主动降挡并启用应急上限"
+                fi
+            else
+                retrans_high_cs=0
+                if [ "$retrans_alert" -eq 1 ] && { [ "$retrans_pct_x10" -le "$retrans_clear_x10" ] || [ "$active_flow" -eq 0 ]; }; then
+                    retrans_alert=0
+                    ST_RETRANS_ALERT=0
+                    state_dirty=1
+                    log "重传率恢复正常（${retrans_pct_str}%），解除应急锁定"
+                fi
+            fi
+        fi
+
+        # 检查北京时间晚高峰时段切换（保留 elapsed_cs，仅按新阶段上限裁剪并热改 tc）
+        if is_peak_now "$now"; then new_profile="peak"; else new_profile="offpeak"; fi
+        if [ "$new_profile" != "$active_profile" ]; then
+            active_profile="$new_profile"
+            ST_ACTIVE_PROFILE="$active_profile"
+            if [ "$active_profile" = peak ]; then
+                active_stages="$PEAK_RATE_STAGES"
+                log "进入北京时间晚高峰时段（${PEAK_WINDOW}），切换限速阶段：$active_stages"
+            else
+                active_stages="$RATE_STAGES"
+                log "退出北京时间晚高峰时段，恢复平峰限速阶段：$active_stages"
+            fi
+            finite_stage_sec="$(finite_stage_seconds "$active_stages")"
+            max_elapsed_cs=$(((finite_stage_sec + RECOVERY_SECONDS) * 100))
+            if [ "$RECOVERY_MODE" = gradual ] && [ "$elapsed_cs" -gt "$max_elapsed_cs" ]; then
+                elapsed_cs="$max_elapsed_cs"
+            fi
+            state_dirty=1
+        fi
 
         # egress 模式仅按出站采样，避免入站/补充下载干扰出站限速；both 模式按单向峰值采样。
         if [ "$DIRECTION" = both ]; then
@@ -1306,7 +2201,7 @@ run() {
             if [ "$RECOVERY_MODE" = gradual ] && [ "$elapsed_cs" -gt "$max_elapsed_cs" ]; then
                 elapsed_cs="$max_elapsed_cs"
             fi
-        elif [ "$sample_bps" -lt "$recovery_threshold_bps" ]; then
+        elif [ "$retrans_alert" -eq 0 ] && [ "$sample_bps" -lt "$recovery_threshold_bps" ]; then
             if [ "$RECOVERY_MODE" = gradual ]; then
                 if [ "$elapsed_cs" -gt 0 ]; then
                     decay_cs=$((dt_cs * decay_ratio_pct / 100))
@@ -1327,12 +2222,17 @@ run() {
                 fi
             fi
         else
-            # 位于 [RECOVERY_RATE_MBPS, ACTIVE_RATE_MBPS) 迟滞舒适区：冻结当前挡位，不降挡也不重置
+            # 位于 [RECOVERY_RATE_MBPS, ACTIVE_RATE_MBPS) 迟滞舒适区或重传自保锁定期间：冻结当前挡位
             low_rate_cs=0
         fi
 
         elapsed=$((elapsed_cs / 100))
-        current_rate="$(stage_rate "$elapsed")"
+        stage_target="$(stage_rate "$elapsed" "$active_stages")"
+        if [ "$retrans_alert" -eq 1 ] && awk -v e="$RETRANS_EMERGENCY_MBPS" 'BEGIN { exit !(e > 0) }'; then
+            current_rate="$(min_float_str "$stage_target" "$RETRANS_EMERGENCY_MBPS")"
+        else
+            current_rate="$stage_target"
+        fi
         if [ "$current_rate" != "$applied_rate" ]; then
             local prev_applied="$applied_rate"
             apply_rate "$iface" "$current_rate"
@@ -1342,14 +2242,33 @@ run() {
             ST_ACTIVE_SECONDS="$elapsed"
             state_dirty=1
             if awk -v cur="$current_rate" -v prev="$prev_applied" 'BEGIN { exit !(cur > prev) }'; then
-                log "恢复限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，剩余活跃 ${elapsed}s）"
+                log "恢复限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，时段 ${active_profile}，剩余活跃 ${elapsed}s）"
             else
-                log "应用限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，活跃 ${elapsed}s）"
+                log "应用限速：${current_rate} Mbps（队列 ${ACTIVE_QDISC_LABEL}，时段 ${active_profile}，活跃 ${elapsed}s）"
             fi
         fi
 
-        now_epoch_var now
-        beijing_hour_month_vars "$now" hour month
+        # 通知后台补充下载当前业务负载状态（0=正常，1=降半避让，2=暂停避让）
+        if [ "$retrans_alert" -eq 1 ] || { [ "$elapsed" -ge "$finite_stage_sec" ] && [ "$sample_bps" -ge "$active_threshold_bps" ]; }; then
+            new_busy_mode=2
+        elif [ "$sample_bps" -ge "$active_threshold_bps" ] || [ "$elapsed" -gt 0 ]; then
+            new_busy_mode=1
+        else
+            new_busy_mode=0
+        fi
+        if [ "$new_busy_mode" -ne "$busy_mode" ]; then
+            busy_mode="$new_busy_mode"
+            write_worker_ctrl "$busy_mode"
+        fi
+
+        # 每 60s 巡检 tc qdisc 是否被外部操作清除，若丢失则自愈恢复
+        if [ $((now - last_qdisc_check)) -ge 60 ]; then
+            if ! qdisc_present_on_dev "$iface" || { [ "$DIRECTION" = both ] && { ! ip link show ifb-at >/dev/null 2>&1 || ! qdisc_present_on_dev ifb-at; }; }; then
+                log "检测到网卡队列丢失，自动恢复 ${applied_rate} Mbps 限速规则"
+                apply_rate "$iface" "$applied_rate"
+            fi
+            last_qdisc_check="$now"
+        fi
 
         # 更新流量统计（interface 模式零 fork 直接复用 raw_rx/raw_tx；port 模式每 5s 或跨小时采样 nft）
         local stats_updated=0
@@ -1696,9 +2615,45 @@ configure_one() {
                 rhs="\"$value\""
             fi
             ;;
-        RATE_STAGES)
-            [[ "$value" =~ ^[0-9]+([.][0-9]+)?:[0-9]+(,[0-9]+([.][0-9]+)?:[0-9]+)*$ ]] || { echo '格式示例：160:15,100:15,60:25,30:0'; return 1; }
+        RATE_STAGES|PEAK_RATE_STAGES)
+            [[ "$value" =~ ^[0-9]+([.][0-9]+)?:[0-9]+(,[0-9]+([.][0-9]+)?:[0-9]+)*$ ]] || { echo '格式示例：160:15,120:15,80:25,60:0'; return 1; }
             rhs="\"$value\""
+            ;;
+        PEAK_ENABLED|RETRANS_ENABLED|DOWNLOAD_BUSY_AVOID|DOWNLOAD_CONGESTION_BACKOFF|DOWNLOAD_CN_PREFLIGHT|DOWNLOAD_CN_STRICT)
+            [[ "$value" == true || "$value" == false ]] || { echo "请输入 true 或 false。"; return 1; }
+            ;;
+        PEAK_WINDOW)
+            valid_peak_window "$value" || { echo "格式示例：19:30-23:30 或 20:00-01:00"; return 1; }
+            rhs="\"$value\""
+            ;;
+        PEAK_DOWNLOAD_MODE)
+            [[ "$value" == normal || "$value" == half || "$value" == pause ]] || { echo "请输入 normal、half 或 pause。"; return 1; }
+            rhs="\"$value\""
+            ;;
+        CAKE_RTT_MS)
+            is_uint "$value" && [ "$value" -ge 1 ] && [ "$value" -le 1000 ] || { echo "请输入 1 到 1000 的整数毫秒数。"; return 1; }
+            ;;
+        CAKE_OVERHEAD)
+            [[ "$value" == ethernet || "$value" == none ]] || { echo "请输入 ethernet 或 none。"; return 1; }
+            rhs="\"$value\""
+            ;;
+        RETRANS_EMERGENCY_MBPS)
+            is_num "$value" || { echo "请输入非负数字（0 表示不额外压低）。"; return 1; }
+            ;;
+        DOWNLOAD_JITTER_MIN_PCT)
+            is_uint "$value" && [ "$value" -ge 20 ] && [ "$value" -le 100 ] || { echo "请输入 20 到 100 的整数。"; return 1; }
+            ;;
+        DOWNLOAD_COOLDOWN_SECONDS)
+            is_uint "$value" && [ "$value" -le 300 ] || { echo "请输入 0 到 300 的整数。"; return 1; }
+            ;;
+        DOWNLOAD_CONGESTION_RATIO_PCT)
+            is_uint "$value" && [ "$value" -ge 10 ] && [ "$value" -le 90 ] || { echo "请输入 10 到 90 的整数。"; return 1; }
+            ;;
+        DOWNLOAD_CONGESTION_SLOW_BATCHES)
+            is_uint "$value" && [ "$value" -ge 1 ] && [ "$value" -le 20 ] || { echo "请输入 1 到 20 的整数。"; return 1; }
+            ;;
+        DOWNLOAD_CONGESTION_COOLDOWN_SECONDS)
+            is_uint "$value" && [ "$value" -le 7200 ] || { echo "请输入 0 到 7200 的整数。"; return 1; }
             ;;
         ACTIVE_RATE_MBPS|RECOVERY_RATE_MBPS|DOWNLOAD_RX_FRACTION|RECOVERY_DECAY_RATIO)
             [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "请输入非负数字。"; return 1; }
@@ -1742,6 +2697,16 @@ configure_one() {
         DOWNLOAD_URL)
             valid_url "$value" || { echo "请输入有效的 https:// URL（不含空白或引号）。"; return 1; }
             rhs="'$value'"
+            rm -f "$SOURCE_HEALTH_FILE"
+            ;;
+        DOWNLOAD_BACKUP_URLS)
+            if [ "$value" = none ] || [ "$value" = clear ]; then
+                rhs="''"
+            else
+                valid_backup_urls "$value" || { echo "请输入逗号分隔的有效 https:// URL（输入 clear 清空）。"; return 1; }
+                rhs="'$value'"
+            fi
+            rm -f "$SOURCE_HEALTH_FILE"
             ;;
         *) echo "不支持修改此配置项。"; return 1 ;;
     esac
@@ -1862,7 +2827,7 @@ config_submenu() {
                     load_config
                     echo "====== 限速策略与网卡 ======"
                     menu_option 1 "网卡（当前：${IFACE:-自动检测}）"
-                    menu_option 2 "分阶段速率（当前：$RATE_STAGES）"
+                    menu_option 2 "平峰分阶段速率（当前：$RATE_STAGES）"
                     menu_option 3 "高载降挡阈值（当前：≥ $ACTIVE_RATE_MBPS Mbps）"
                     menu_option 4 "低载恢复阈值（当前：< $RECOVERY_RATE_MBPS Mbps）"
                     menu_option 5 "恢复模式（当前：$RECOVERY_MODE；gradual 渐进 / reset 重置）"
@@ -1870,11 +2835,17 @@ config_submenu() {
                     menu_option 7 "底挡缓冲/恢复等待秒数（当前：$RECOVERY_SECONDS 秒）"
                     menu_option 8 "限速方向（当前：$DIRECTION）"
                     menu_option 9 "队列算法（当前：$QDISC_TYPE；auto/cake/tbf）"
+                    menu_option 10 "CAKE RTT 参数（当前：${CAKE_RTT_MS}ms / ${CAKE_OVERHEAD}）"
+                    menu_option 11 "晚高峰策略开关（当前：$PEAK_ENABLED）"
+                    menu_option 12 "晚高峰时段（当前：$PEAK_WINDOW）"
+                    menu_option 13 "晚高峰分阶段速率（当前：$PEAK_RATE_STAGES）"
+                    menu_option 14 "TCP 重传率自保开关（当前：$RETRANS_ENABLED）"
+                    menu_option 15 "重传应急兜底速率（当前：${RETRANS_EMERGENCY_MBPS} Mbps）"
                     menu_option 0 "返回配置菜单"
-                    read -r -p "请选择 [0-9]: " choice
+                    read -r -p "请选择 [0-15]: " choice
                     case "$choice" in
                         1) configure_one IFACE "网卡名（输入 auto 自动检测）" || true; pause_menu ;;
-                        2) configure_one RATE_STAGES "分阶段速率 Mbps:秒数" || true; pause_menu ;;
+                        2) configure_one RATE_STAGES "平峰分阶段速率 Mbps:秒数" || true; pause_menu ;;
                         3) configure_one ACTIVE_RATE_MBPS "达到该吞吐率时开始推进降挡 (Mbps)" || true; pause_menu ;;
                         4) configure_one RECOVERY_RATE_MBPS "低于该吞吐率时开始恢复回血 (Mbps)" || true; pause_menu ;;
                         5) configure_one RECOVERY_MODE "恢复模式（gradual 渐进回血，reset 连续低速重置）" || true; pause_menu ;;
@@ -1882,6 +2853,12 @@ config_submenu() {
                         7) configure_one RECOVERY_SECONDS "gradual 底挡缓冲秒数 / reset 连续低速秒数" || true; pause_menu ;;
                         8) configure_one DIRECTION "输入 egress 或 both" || true; pause_menu ;;
                         9) configure_one QDISC_TYPE "队列算法（auto/cake/tbf）" || true; pause_menu ;;
+                        10) configure_one CAKE_RTT_MS "CAKE 目标 RTT 毫秒数（默认 50）" || true; pause_menu ;;
+                        11) configure_one PEAK_ENABLED "启用北京时间晚高峰策略？输入 true 或 false" || true; pause_menu ;;
+                        12) configure_one PEAK_WINDOW "晚高峰时段（如 19:30-23:30）" || true; pause_menu ;;
+                        13) configure_one PEAK_RATE_STAGES "晚高峰分阶段速率 Mbps:秒数" || true; pause_menu ;;
+                        14) configure_one RETRANS_ENABLED "启用 30s TCP 重传率自保？输入 true 或 false" || true; pause_menu ;;
+                        15) configure_one RETRANS_EMERGENCY_MBPS "重传自保应急速率上限 Mbps（0 表示不额外压低）" || true; pause_menu ;;
                         0) break ;;
                         *) echo "无效选项"; sleep 1 ;;
                     esac
@@ -1902,8 +2879,16 @@ config_submenu() {
                     menu_option 6 "下载速度上限（当前：$rate_mbps Mbps；0 为不限）"
                     menu_option 7 "腾讯镜像下载 URL"
                     menu_option 8 "单轮下载总超时（当前：$DOWNLOAD_TIMEOUT_SECONDS 秒；0 为不限）"
+                    menu_option 9 "晚高峰补流策略（当前：$PEAK_DOWNLOAD_MODE；normal/half/pause）"
+                    menu_option 10 "速率抖动下限比例（当前：${DOWNLOAD_JITTER_MIN_PCT}%；100 为不抖动）"
+                    menu_option 11 "批间随机冷却上限（当前：${DOWNLOAD_COOLDOWN_SECONDS}s；0 为不冷却）"
+                    menu_option 12 "业务高负载自动避让（当前：$DOWNLOAD_BUSY_AVOID）"
+                    menu_option 13 "入站拥塞长退避开关（当前：$DOWNLOAD_CONGESTION_BACKOFF；连续${DOWNLOAD_CONGESTION_SLOW_BATCHES}批<${DOWNLOAD_CONGESTION_RATIO_PCT}%）"
+                    menu_option 14 "拥塞长退避冷却上限（当前：${DOWNLOAD_CONGESTION_COOLDOWN_SECONDS}s；0 为不跨轮冷却）"
+                    menu_option 15 "备用下载源列表（当前：$([ -n "$DOWNLOAD_BACKUP_URLS" ] && printf '已配置备用源' || printf '无')）"
+                    menu_option 16 "大陆 IP 归属防污染预检（当前：$DOWNLOAD_CN_PREFLIGHT）"
                     menu_option 0 "返回配置菜单"
-                    read -r -p "请选择 [0-8]: " choice
+                    read -r -p "请选择 [0-16]: " choice
                     case "$choice" in
                         1) configure_one DOWNLOAD_ENABLED "启用自动下载补足？输入 true 或 false" || true; pause_menu ;;
                         2) configure_one TRAFFIC_STATS_MODE "统计模式（interface 整卡，port 代理端口）" || true; pause_menu ;;
@@ -1911,8 +2896,16 @@ config_submenu() {
                         4) configure_one DOWNLOAD_RX_FRACTION "目标入站/出站比例（2 表示入站为出站的 2 倍）" || true; pause_menu ;;
                         5) configure_one MAX_DOWNLOAD_BYTES_PER_HOUR "每小时最大下载字节数（0 为不限）" || true; pause_menu ;;
                         6) configure_one DOWNLOAD_RATE_LIMIT "下载限速 Mbps（30 表示 30 Mbps，0 为不限）" || true; pause_menu ;;
-                        7) configure_one DOWNLOAD_URL "下载 URL" || true; pause_menu ;;
+                        7) configure_one DOWNLOAD_URL "主下载 URL" || true; pause_menu ;;
                         8) configure_one DOWNLOAD_TIMEOUT_SECONDS "单轮下载总超时秒数（0 为不限）" || true; pause_menu ;;
+                        9) configure_one PEAK_DOWNLOAD_MODE "晚高峰补流模式（normal/half/pause）" || true; pause_menu ;;
+                        10) configure_one DOWNLOAD_JITTER_MIN_PCT "速率抖动下限百分比（20-100，推荐 70）" || true; pause_menu ;;
+                        11) configure_one DOWNLOAD_COOLDOWN_SECONDS "批间随机冷却上限秒数（0-300，推荐 5）" || true; pause_menu ;;
+                        12) configure_one DOWNLOAD_BUSY_AVOID "业务繁忙时自动降半/暂停补流？输入 true 或 false" || true; pause_menu ;;
+                        13) configure_one DOWNLOAD_CONGESTION_BACKOFF "启用入站拥塞长退避？输入 true 或 false" || true; pause_menu ;;
+                        14) configure_one DOWNLOAD_CONGESTION_COOLDOWN_SECONDS "拥塞长退避冷却上限秒数（0-7200，默认 1800）" || true; pause_menu ;;
+                        15) configure_one DOWNLOAD_BACKUP_URLS "逗号分隔备用 URL（输入 clear 清空）" || true; pause_menu ;;
+                        16) configure_one DOWNLOAD_CN_PREFLIGHT "启用大陆 IP 归属防污染预检？输入 true 或 false" || true; pause_menu ;;
                         0) break ;;
                         *) echo "无效选项"; sleep 1 ;;
                     esac

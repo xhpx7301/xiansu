@@ -4,9 +4,11 @@
 
 ## 功能
 
-- 默认限速阶段：`160 Mbps` 持续 15 秒 → `100 Mbps` 持续 15 秒 → `60 Mbps` 持续 25 秒 → 最后保持 `30 Mbps`。
+- 默认平峰限速阶段：`160 Mbps` 持续 15 秒 → `120 Mbps` 持续 15 秒 → `80 Mbps` 持续 25 秒 → 最后保持 `60 Mbps`。
+- 北京时间晚高峰策略（默认 `19:30–23:30`）：进入时段后保留活跃计时热切换至 `140 Mbps` 持续 15 秒 → `100 Mbps` 持续 15 秒 → `70 Mbps` 持续 25 秒 → 最后保持 `50 Mbps`，不断流不丢队列；支持跨零点与多时段配置。
 - 默认限速方向为出站，限制整张网卡上的出站流量；`egress` 模式下仅按出站速率判定阶段，避免入站或补充下载干扰出站限速。
-- 队列算法默认 `auto`：优先使用 `CAKE` 智能队列，内核不支持时自动回退至 `TBF + FQ/FQ-CoDel`（保留 BBR 友好性并将最小突发设为 64 KiB 防止 GSO 丢包）。
+- 队列算法默认 `auto`：优先使用 `CAKE` 智能队列（默认配置 `rtt 50ms`、`ethernet` 帧开销补偿及 `triple-isolate / split-gso / nonat / nowash / no-ack-filter`，不支持高级参数时自动兼容回退），内核不支持 CAKE 时回退至 `TBF + FQ/FQ-CoDel`；主循环每 60 秒巡检队列，丢失时自动自愈恢复。
+- TCP 重传率异常自保：每秒读取 `/proc/net/snmp`，在出站活跃时计算 30 秒滑动重传率；若连续 15 秒 ≥ `8%`，不等吞吐量计时满立即主动降挡并锁定应急上限（默认 `40 Mbps`），直到重传率回落 ≤ `3%` 后恢复。
 - 双阈值迟滞与渐进回血：吞吐率 `≥ 20 Mbps` 累加活跃计时推进降挡；`< 10 Mbps` 按 `1:1` 逐秒渐进回血（最低挡带 `25 秒` 缓冲上限，避免超长下载后恢复过慢，也避免反复满血爆发触发云商限速）；介于 `10–20 Mbps` 时冻结当前挡位。同时保留 `RECOVERY_MODE="reset"` 传统连续低速重置模式。
 - 按北京时间（UTC+8）小时和月度采用增量累计统计整机入站和出站字节数；服务重启和服务器重启都不会清零本月累计。
 - 支持整卡统计和多个代理端口统计；端口模式可统计 TCP/UDP 49912 等固定监听端口。
@@ -14,7 +16,9 @@
 - 按北京时间每月 1 日 00:00 重置月度统计，显示本月累计入站、出站、当前缺口和实际补充流量。
 - 默认目标为：入站流量达到出站流量的 `2` 倍，即入站比出站多 100%。
 - 发现入站缺口后，在后台异步子进程中从配置的腾讯 npm 镜像批量复用连接（HTTP Keep-Alive / HTTP/2）下载文件补足，不阻塞每秒限速采样，并按整轮总耗时执行超时控制。
-- 补充下载默认限制为 `3750000` 字节/秒，约等于 `30 Mbps`。
+- 补充下载支持多源轮询与大陆 IP 归属防污染预检（主源腾讯 npm 镜像 + 4 个微信官方大陆 CDN 备用源并配合有界 `Range` 分段拉取；拉取前优先校验系统 DNS 与阿里 DoH 解析是否为中国大陆全局 IP，命中并绑定 `--resolve` 直连，非大陆/污染源自动冷却 30 分钟并无缝切换备用源）。
+- 补充下载同时支持晚高峰自动控速（`PEAK_DOWNLOAD_MODE="half"` 默认折半）、速率随机抖动（`70%–100%`）、批间随机冷却、业务出站高负载避让，以及基于**实际下载速率衰减**的入站拥塞长退避（连续 3 批实测速率低于目标速率 40% 时提前中止本轮并进入 15–30 分钟冷却）。
+- 补充下载默认上限为 `3750000` 字节/秒（约 `30 Mbps`，晚高峰折半约 `15 Mbps`）。
 - 下载内容写入 `/dev/null`，不会在硬盘上累积下载文件；日志文件达到 5 MiB 自动轮转。
 - 支持通过 IFB 对入站和出站同时限速。
 - `xs` 首页提供终端状态面板，集中显示服务、网卡、队列算法、小时流量、当前限速阶段和入站补充缺口。
@@ -103,7 +107,11 @@ sudo /usr/local/bin/adaptive-traffic.sh update
 
 ```bash
 IFACE=""
-RATE_STAGES="160:15,100:15,60:25,30:0"
+RATE_STAGES="160:15,120:15,80:25,60:0"
+PEAK_ENABLED=true
+PEAK_WINDOW="19:30-23:30"
+PEAK_RATE_STAGES="140:15,100:15,70:25,50:0"
+PEAK_DOWNLOAD_MODE="half"
 ACTIVE_RATE_MBPS=20
 RECOVERY_RATE_MBPS=10
 RECOVERY_MODE="gradual"
@@ -111,6 +119,16 @@ RECOVERY_DECAY_RATIO=1
 RECOVERY_SECONDS=25
 DIRECTION="egress"
 QDISC_TYPE="auto"
+CAKE_RTT_MS=50
+CAKE_OVERHEAD="ethernet"
+RETRANS_ENABLED=true
+RETRANS_WINDOW_SECONDS=30
+RETRANS_MIN_RATE_MBPS=8
+RETRANS_MIN_OUTSEGS=500
+RETRANS_TRIGGER_PCT=8
+RETRANS_TRIGGER_SECONDS=15
+RETRANS_CLEAR_PCT=3
+RETRANS_EMERGENCY_MBPS=40
 
 DOWNLOAD_ENABLED=true
 TRAFFIC_STATS_MODE="interface"
@@ -118,8 +136,18 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
+DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
+DOWNLOAD_CN_PREFLIGHT=true
+DOWNLOAD_CN_STRICT=false
 DOWNLOAD_RATE_LIMIT="3750000"
 DOWNLOAD_TIMEOUT_SECONDS=1800
+DOWNLOAD_JITTER_MIN_PCT=70
+DOWNLOAD_COOLDOWN_SECONDS=5
+DOWNLOAD_BUSY_AVOID=true
+DOWNLOAD_CONGESTION_BACKOFF=true
+DOWNLOAD_CONGESTION_RATIO_PCT=40
+DOWNLOAD_CONGESTION_SLOW_BATCHES=3
+DOWNLOAD_CONGESTION_COOLDOWN_SECONDS=1800
 ```
 
 开启补充流量并应用目标比例：
@@ -137,6 +165,9 @@ PROXY_PORTS="49912"
 DOWNLOAD_RX_FRACTION=2
 MAX_DOWNLOAD_BYTES_PER_HOUR=0
 DOWNLOAD_URL='https://mirrors.tencent.com/npm/lodash/-/lodash-4.17.21.tgz'
+DOWNLOAD_BACKUP_URLS='https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb,https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe,https://dldir1.qq.com/weixin/Windows/WeChatSetup.exe'
+DOWNLOAD_CN_PREFLIGHT=true
+DOWNLOAD_CN_STRICT=false
 DOWNLOAD_RATE_LIMIT="3750000"
 ```
 
@@ -176,15 +207,17 @@ sudo journalctl -u adaptive-traffic.service --since '2 hours ago' --no-pager | g
 脚本每秒读取一次网卡收发计数器并按真实时间间隔折算吞吐率。采用**双阈值迟滞 + 渐进回血**状态机：
 
 ```text
-高流量活跃 0–15 秒        160 Mbps
-高流量活跃 15–30 秒       100 Mbps
-高流量活跃 30–55 秒        60 Mbps
-高流量活跃超过 55 秒       30 Mbps（默认活跃计时封顶在 55 + 25 = 80 秒）
+平峰高流量活跃 0–15 秒    160 Mbps（晚高峰 140 Mbps）
+平峰高流量活跃 15–30 秒   120 Mbps（晚高峰 100 Mbps）
+平峰高流量活跃 30–55 秒    80 Mbps（晚高峰  70 Mbps）
+平峰高流量活跃超过 55 秒   60 Mbps（晚高峰  50 Mbps；重传异常触发时应急封顶 40 Mbps）
 ```
 
 - **高负载降挡**：仅当采样吞吐率 `≥ ACTIVE_RATE_MBPS`（默认 `20 Mbps`）时累加活跃计时并推进降挡；
 - **迟滞舒适区**：吞吐率介于 `[RECOVERY_RATE_MBPS, ACTIVE_RATE_MBPS)`（默认 `10–20 Mbps`）时冻结当前挡位，正常看视频等中低负载不会被推向最低挡；
-- **渐进回血（`RECOVERY_MODE="gradual"`，默认）**：吞吐率 `< RECOVERY_RATE_MBPS`（默认 `10 Mbps`）时，每低速 1 秒使活跃计时按 `RECOVERY_DECAY_RATIO`（默认 `1`）回退 1 秒，依次平滑回升至 `60 → 100 → 160 Mbps`，不会因偶发 1 秒脉冲前功尽弃；最低挡活跃计时封顶在 `有限阶段总时长 + RECOVERY_SECONDS`（默认 `80s`），既保证长下载结束后约 25 秒就能脱离 `30 Mbps`，又防止频繁满血爆发踩中云商 QoS 限速线；
+- **渐进回血（`RECOVERY_MODE="gradual"`，默认）**：吞吐率 `< RECOVERY_RATE_MBPS`（默认 `10 Mbps`）且未处于重传自保锁定状态时，每低速 1 秒使活跃计时按 `RECOVERY_DECAY_RATIO`（默认 `1`）回退 1 秒，依次平滑回升，不会因偶发 1 秒脉冲前功尽弃；最低挡活跃计时封顶在 `有限阶段总时长 + RECOVERY_SECONDS`（默认 `80s`），既保证长下载结束后约 25 秒就能脱离底挡，又防止频繁满血爆发踩中云商 QoS 限速线；
+- **晚高峰动态收紧（`PEAK_ENABLED=true`）**：北京时间进入 `PEAK_WINDOW`（默认 `19:30-23:30`）时保留当前 `elapsed_cs`（按新阶段总时长上限裁剪）并热切换为 `PEAK_RATE_STAGES`，全程不断流；
+- **TCP 重传率异常自保（`RETRANS_ENABLED=true`）**：当 15 秒出站均速 `≥ 8 Mbps` 且 30 秒 `OutSegs ≥ 500` 时，若 30 秒滑动重传率连续 15 秒 `≥ 8%`，立即向下一挡推进并锁定在 `min(当前挡位, RETRANS_EMERGENCY_MBPS)`（默认 `40 Mbps`），同时冻结回血，直到重传率回落至 `≤ 3%` 或业务空闲后自动解除；
 - 如需传统“连续低速满 N 秒一次性重置到第一阶段”，可将 `RECOVERY_MODE` 设为 `reset`。
 
 `DIRECTION="egress"` 仅对出站方向限速，并只按出站速率判定限速阶段。设置为 `DIRECTION="both"` 时，脚本会创建 `ifb-at`，使用固定优先级过滤器把入站流量导入后再同时对出站与入站限速（按单向峰值判定限速阶段）。队列算法默认 `QDISC_TYPE="auto"`，优先使用 `CAKE`，内核不支持时自动回退至 `TBF + FQ/FQ-CoDel`（动态换挡优先使用 `tc qdisc change` 避免清空队列）。`tc` 是网卡级规则，服务器已有其他 qdisc 或流量整形配置时应先检查，避免规则互相覆盖。
